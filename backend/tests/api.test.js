@@ -1,17 +1,35 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'fs'
+import path from 'path'
+import { fileURLToPath } from 'url'
 import jwt from 'jsonwebtoken'
 
+import { hasExplicitFirebaseCredentials, setDbForTesting, getDb, COLLECTIONS } from '../db/firebase.js'
+import { createMockFirestore } from './mockFirestore.js'
+import { seedFirestore } from '../scripts/seed.js'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+const EXTRAS_PATH = path.resolve(__dirname, '../data/business_extras.json')
+const originalExtrasContent = fs.existsSync(EXTRAS_PATH) ? fs.readFileSync(EXTRAS_PATH, 'utf-8') : null
+
+const useMock = process.env.USE_IN_MEMORY_FIRESTORE === 'true' || !hasExplicitFirebaseCredentials()
+if (useMock) {
+  console.log('ℹ️ Ejecutando tests contra Firestore en memoria (no se detectaron credenciales de Service Account o emulador).')
+  setDbForTesting(createMockFirestore())
+  await seedFirestore()
+} else {
+  console.log('🔥 Ejecutando tests contra Cloud Firestore real / emulador.')
+}
+
 process.env.PORT = '3009'
-const { app, server } = await import('../server.js')
+const { server, invalidateConfigCache } = await import('../server.js')
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-cambiar-en-produccion'
 const API_URL = 'http://localhost:3009'
 
-// Helper para generar tokens de prueba
-const createToken = (payload) => {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: '1h' })
-}
+const createToken = (payload) => jwt.sign(payload, JWT_SECRET, { expiresIn: '1h' })
 
 const tokenAdmin = createToken({
   usuario_id: 'admin-1',
@@ -27,22 +45,26 @@ const tokenColaborador = createToken({
   email: 'colab@test.com'
 })
 
-test('1. GET /health/db responde con status y tiempoMs', async () => {
+test('1. GET /health/db responde con status activo y tiempoMs', async () => {
   const res = await fetch(`${API_URL}/health/db`)
   const data = await res.json()
 
-  assert.ok(res.status === 200 || res.status === 503, 'Debe devolver código 200 o 503')
-  assert.equal(typeof data.activa, 'boolean', 'data.activa debe ser booleano')
+  assert.equal(res.status, 200, 'Debe devolver código 200 con Firestore disponible')
+  assert.equal(data.activa, true, 'data.activa debe ser true')
+  assert.equal(data.provider, 'firebase-firestore')
   assert.equal(typeof data.tiempoMs, 'number', 'data.tiempoMs debe ser número')
   assert.ok(data.tiempoMs >= 0, 'tiempoMs debe ser positivo')
 })
 
 test('2. GET /health responde con status ok', async () => {
   const res = await fetch(`${API_URL}/health`)
-  assert.ok(res.status === 200 || res.status === 500)
+  assert.equal(res.status, 200)
+  const data = await res.json()
+  assert.equal(data.status, 'ok')
 })
 
-test('3. GET /api/config devuelve la configuración del negocio único', async () => {
+test('3. GET /api/config devuelve la configuración del negocio sin exponer mp_access_token', async () => {
+  invalidateConfigCache()
   const res = await fetch(`${API_URL}/api/config`)
   assert.equal(res.status, 200)
 
@@ -51,6 +73,7 @@ test('3. GET /api/config devuelve la configuración del negocio único', async (
   assert.ok(Array.isArray(data.canchas), 'Debe tener arreglo de canchas')
   assert.ok(Array.isArray(data.horarios), 'Debe tener arreglo de horarios')
   assert.ok(data.canchas.length > 0, 'Debe tener al menos una cancha')
+  assert.equal(data.mp_access_token, undefined, 'No debe exponer el access token de Mercado Pago públicamente')
 })
 
 test('4. GET /api/turnos-ocupados devuelve turnos', async () => {
@@ -159,25 +182,66 @@ test('10. Rutas con prefijo /api/admin (Vercel Serverless routing) responden cor
 
 test('11. GET /api/health y /api/health/db funcionan con prefijo /api', async () => {
   const resHealth = await fetch(`${API_URL}/api/health`)
-  assert.ok(resHealth.status === 200 || resHealth.status === 500)
+  assert.equal(resHealth.status, 200)
 
   const resDb = await fetch(`${API_URL}/api/health/db`)
-  assert.ok(resDb.status === 200 || resDb.status === 503)
+  assert.equal(resDb.status, 200)
 })
 
-test('12. /api/confirmar-pago detecta colisiones de doble reserva simultánea (409)', async () => {
-  const dummyPid = 'payment_test_' + Date.now()
-  // Intentar confirmar un pago cuando el turno ya pertenece a otro pago
+test('12. /api/confirmar-pago es idempotente y detecta colisiones de doble reserva simultánea (409)', async () => {
+  const firstPid = 'payment_orig_' + Date.now()
+  const conflictPid = 'payment_conflict_' + Date.now()
+  const slotFecha = '2026-12-28'
+  const slotHora = '21:00'
+  const slotCancha = '2'
+
+  // 1. Primera confirmación exitosa
+  const resFirst = await fetch(`${API_URL}/api/confirmar-pago`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      payment_id: firstPid,
+      status: 'approved',
+      nombre: 'Jugador 1 Original',
+      telefono: '3804111222',
+      fecha: slotFecha,
+      hora: slotHora,
+      cancha: slotCancha
+    })
+  })
+  assert.equal(resFirst.status, 200)
+  const firstData = await resFirst.json()
+  assert.equal(firstData.ok, true)
+  const firstId = firstData.reserva.id
+
+  // 2. Reintento con el mismo payment_id -> idempotente
+  const resIdempotent = await fetch(`${API_URL}/api/confirmar-pago`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      payment_id: firstPid,
+      status: 'approved',
+      nombre: 'Jugador 1 Original',
+      fecha: slotFecha,
+      hora: slotHora,
+      cancha: slotCancha
+    })
+  })
+  assert.equal(resIdempotent.status, 200)
+  const idempData = await resIdempotent.json()
+  assert.equal(idempData.ya_registrada, true)
+
+  // 3. Segundo jugador con distinto payment_id en el mismo slot -> conflicto 409
   const resConflict = await fetch(`${API_URL}/api/confirmar-pago`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      payment_id: dummyPid,
+      payment_id: conflictPid,
       status: 'approved',
       nombre: 'Jugador 2 Colisión',
-      fecha: '2026-09-25',
-      hora: '15:00',
-      cancha: '2' // Ya ocupada por nacho2 con payment_id 180840223234
+      fecha: slotFecha,
+      hora: slotHora,
+      cancha: slotCancha
     })
   })
 
@@ -187,13 +251,21 @@ test('12. /api/confirmar-pago detecta colisiones de doble reserva simultánea (4
   assert.equal(data.conflicto, true)
   assert.equal(data.error, 'TURNO_DUPLICADO')
 
-  // Limpiar fila de prueba creada
-  const { createClient } = await import('@supabase/supabase-js')
-  const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE)
-  await sb.from('reservas').delete().eq('payment_id', `conflict_${dummyPid}`)
+  // Limpiar documentos de prueba en Firestore
+  const db = getDb()
+  if (firstId) {
+    await db.collection(COLLECTIONS.RESERVAS).doc(firstId).delete()
+  }
+  const conflictSnap = await db
+    .collection(COLLECTIONS.RESERVAS)
+    .where('payment_id', '==', `conflict_${conflictPid}`)
+    .get()
+  for (const docSnap of conflictSnap.docs) {
+    await docSnap.ref.delete()
+  }
 })
 
-test('13. Crear, editar y listar reserva con número de teléfono de contacto', async () => {
+test('13. Crear, editar, listar y eliminar reserva con número de teléfono de contacto', async () => {
   const testFecha = '2026-12-31'
   const testHora = '23:00'
   const testCancha = '1'
@@ -223,28 +295,150 @@ test('13. Crear, editar y listar reserva con número de teléfono de contacto', 
 
   const reservaId = createdData.reserva.id
 
-  // Verificar que al listar aparece con nombre limpio y teléfono separado
+  // Verificar edición de estado_pago y teléfono
+  const resEdit = await fetch(`${API_URL}/api/admin/reservas/${reservaId}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${tokenAdmin}`
+    },
+    body: JSON.stringify({
+      nombre: 'Jugador Editado',
+      telefono: '3804998877',
+      fecha: testFecha,
+      hora: testHora,
+      cancha: testCancha,
+      estado_pago: 'pagado',
+      monto_pagado: 25000
+    })
+  })
+  assert.equal(resEdit.status, 200)
+
+  // Verificar que al listar aparece actualizado
   const resList = await fetch(`${API_URL}/api/admin/reservas`, {
     headers: { Authorization: `Bearer ${tokenAdmin}` }
   })
   const listData = await resList.json()
   const encontrada = listData.find(r => r.id === reservaId)
   assert.ok(encontrada, 'Debe encontrarse la reserva creada')
-  assert.equal(encontrada.nombre, 'Jugador Test Tel')
-  assert.equal(encontrada.telefono, '3804556677')
+  assert.equal(encontrada.nombre, 'Jugador Editado')
+  assert.equal(encontrada.telefono, '3804998877')
+  assert.equal(encontrada.estado_pago, 'pagado')
+
+  // Verificar filtrado por rango de fechas en /api/turnos-ocupados
+  const resOcupados = await fetch(`${API_URL}/api/turnos-ocupados?desde=2026-12-30&hasta=2026-12-31`)
+  assert.equal(resOcupados.status, 200)
+  const ocupados = await resOcupados.json()
+  assert.ok(
+    ocupados.some(o => o.fecha === testFecha && o.hora === testHora && o.cancha === testCancha),
+    'Debe figurar como ocupado en el rango de fechas'
+  )
 
   // Limpiar reserva de prueba
   if (reservaId) {
-    await fetch(`${API_URL}/api/admin/reservas/${reservaId}`, {
+    const resDel = await fetch(`${API_URL}/api/admin/reservas/${reservaId}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${tokenAdmin}` }
     })
+    assert.equal(resDel.status, 200)
   }
 })
 
+test('14. CRUD de colaboradores (crear, evitar duplicados, login y eliminar)', async () => {
+  const email = `colab_${Date.now()}@test.com`
+
+  const resCreate = await fetch(`${API_URL}/api/admin/colaboradores`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${tokenAdmin}`
+    },
+    body: JSON.stringify({
+      nombre: 'Nuevo Colaborador',
+      email,
+      password: 'secret-colab-password'
+    })
+  })
+  assert.equal(resCreate.status, 200)
+  const createData = await resCreate.json()
+  assert.equal(createData.ok, true)
+  assert.equal(createData.usuario.password, undefined, 'No debe devolver la contraseña en la respuesta')
+  const colabId = createData.usuario.id
+
+  // Intento duplicado -> 400
+  const resDup = await fetch(`${API_URL}/api/admin/colaboradores`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${tokenAdmin}`
+    },
+    body: JSON.stringify({
+      nombre: 'Duplicado',
+      email: email.toUpperCase(),
+      password: 'otro'
+    })
+  })
+  assert.equal(resDup.status, 400)
+
+  // Login del colaborador creado
+  const resLogin = await fetch(`${API_URL}/api/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password: 'secret-colab-password' })
+  })
+  assert.equal(resLogin.status, 200)
+  const loginData = await resLogin.json()
+  assert.equal(loginData.user.rol, 'colaborador')
+
+  // Eliminar colaborador
+  const resDel = await fetch(`${API_URL}/api/admin/colaboradores/${colabId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${tokenAdmin}` }
+  })
+  assert.equal(resDel.status, 200)
+})
+
+test('15. Gestión de canchas y configuración en Firestore', async () => {
+  const resAdd = await fetch(`${API_URL}/api/admin/canchas`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${tokenAdmin}`
+    },
+    body: JSON.stringify({ nombre: 'Cancha Test Firestore', precio: 32000 })
+  })
+  assert.equal(resAdd.status, 200)
+  const addData = await resAdd.json()
+  assert.equal(addData.ok, true)
+  const canchaId = addData.cancha.id
+
+  // Pausar cancha
+  const resToggle = await fetch(`${API_URL}/api/admin/canchas/${canchaId}/disponibilidad`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${tokenAdmin}`
+    },
+    body: JSON.stringify({ activa: false })
+  })
+  assert.equal(resToggle.status, 200)
+  const toggleData = await resToggle.json()
+  const pausada = toggleData.canchas.find(c => c.id === canchaId)
+  assert.equal(pausada.activa, false)
+
+  // Eliminar cancha de prueba
+  const resDel = await fetch(`${API_URL}/api/admin/canchas/${canchaId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${tokenAdmin}` }
+  })
+  assert.equal(resDel.status, 200)
+})
+
 test.after(() => {
+  if (originalExtrasContent !== null) {
+    fs.writeFileSync(EXTRAS_PATH, originalExtrasContent, 'utf-8')
+  }
   if (server && server.close) {
     server.close()
   }
 })
-

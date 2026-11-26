@@ -1,0 +1,183 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Arquitectura actual: Todas las lecturas y escrituras se realizan
+// exclusivamente desde el backend Express mediante Firebase Admin SDK
+// (Service Account), por lo que el acceso directo desde clientes web/móviles
+// permanece completamente bloqueado por defecto (default deny).
+//
+// Collection: negocios
+// Document ID: "default" (configuración single-tenant del negocio)
+// Fields:
+//   - nombre: string (required, 1..120 chars)
+//   - telefono: string (optional, 0..40 chars)
+//   - direccion: string (optional, 0..200 chars)
+//   - plan: string (optional, 0..50 chars)
+//   - activo: bool (required)
+//   - monto_sena: number (required, >= 0)
+//   - precio_total: number (required, >= 0)
+//   - mp_access_token: string (optional, SENSIBLE - nunca exponer a clientes)
+//   - canchas: list (optional, max 50 items)
+//   - horarios: list (optional, max 48 items)
+//   - created_at: string (required, immutable ISO 8601)
+//   - updated_at: string (optional, ISO 8601)
+//
+// Collection: usuarios
+// Document ID: auto-generated ID
+// Fields:
+//   - email: string (required, PII, valid email, max 120 chars)
+//   - password: string (required, SENSIBLE, max 200 chars)
+//   - nombre: string (required, 1..100 chars)
+//   - rol: string (required, enum: 'admin' | 'colaborador')
+//   - activo: bool (required)
+//   - created_at: string (required, immutable ISO 8601)
+//
+// Collection: reservas
+// Document ID: auto-generated ID
+// Fields:
+//   - nombre: string (required, PII, 1..160 chars)
+//   - telefono: string (optional, PII, 0..40 chars)
+//   - fecha: string (required, format YYYY-MM-DD)
+//   - hora: string (required, format HH:mm)
+//   - cancha: string (required, 1..40 chars)
+//   - pagado: bool (required)
+//   - estado_pago: string (required, enum: 'pagado' | 'señado' | 'sin_pago')
+//   - monto_pagado: number (required, >= 0)
+//   - payment_id: string (optional, max 200 chars)
+//   - is_hold: bool (optional)
+//   - hold_expires_at: number (optional, epoch ms)
+//   - creado_por: string (optional, max 120 chars)
+//   - created_at: string (required, immutable ISO 8601)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 120 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // ===============================================================
+    // Domain Validators (listos para endurecimiento si se habilita acceso cliente)
+    // ===============================================================
+    function isValidNegocio(data) {
+      return hasRequiredFields(['nombre', 'activo', 'monto_sena', 'precio_total', 'created_at']) &&
+        hasOnlyAllowedFields([
+          'nombre', 'telefono', 'direccion', 'plan', 'activo',
+          'monto_sena', 'precio_total', 'mp_access_token',
+          'canchas', 'horarios', 'created_at', 'updated_at'
+        ]) &&
+        validStringLength('nombre', 1, 120) &&
+        data.activo is bool &&
+        data.monto_sena is number && data.monto_sena >= 0 &&
+        data.precio_total is number && data.precio_total >= 0 &&
+        (!('canchas' in data) || (data.canchas is list && data.canchas.size() <= 50)) &&
+        (!('horarios' in data) || (data.horarios is list && data.horarios.size() <= 48));
+    }
+
+    function isValidUsuario(data) {
+      return hasRequiredFields(['email', 'password', 'nombre', 'rol', 'activo', 'created_at']) &&
+        hasOnlyAllowedFields(['email', 'password', 'nombre', 'rol', 'activo', 'created_at']) &&
+        isValidEmail(data.email) &&
+        validStringLength('password', 1, 200) &&
+        validStringLength('nombre', 1, 100) &&
+        data.rol in ['admin', 'colaborador'] &&
+        data.activo is bool;
+    }
+
+    function isValidReserva(data) {
+      return hasRequiredFields(['nombre', 'fecha', 'hora', 'cancha', 'pagado', 'estado_pago', 'monto_pagado', 'created_at']) &&
+        hasOnlyAllowedFields([
+          'nombre', 'telefono', 'fecha', 'hora', 'cancha',
+          'pagado', 'estado_pago', 'monto_pagado', 'payment_id',
+          'is_hold', 'hold_expires_at', 'creado_por', 'created_at'
+        ]) &&
+        validStringLength('nombre', 1, 160) &&
+        data.fecha is string && data.fecha.matches("^\\d{4}-\\d{2}-\\d{2}$") &&
+        data.hora is string && data.hora.matches("^\\d{2}:\\d{2}$") &&
+        validStringLength('cancha', 1, 40) &&
+        data.pagado is bool &&
+        data.estado_pago in ['pagado', 'señado', 'sin_pago'] &&
+        data.monto_pagado is number && data.monto_pagado >= 0;
+    }
+
+    // ===============================================================
+    // Collection Rules (Backend-only via Firebase Admin SDK)
+    // Todas las reglas deniegan acceso directo desde clientes (`false`).
+    // Los validadores se conservan referenciados para validación sintáctica.
+    // ===============================================================
+    match /negocios/{negocioId} {
+      // Contiene mp_access_token (secreto): bloquear completamente desde cliente
+      allow read: if false;
+      allow create: if false && isAuthenticated() && uidUnchanged() && isValidNegocio(request.resource.data);
+      allow update: if false && isAuthenticated() && uidNotModified() && areImmutableFieldsUnchanged(['created_at']) && isValidNegocio(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /usuarios/{usuarioId} {
+      // Contiene PII (email) y credenciales (password): bloquear completamente desde cliente
+      allow read: if false && isOwner(usuarioId);
+      allow create: if false && isOwner(usuarioId) && isValidUsuario(request.resource.data);
+      allow update: if false && isOwner(usuarioId) && areImmutableFieldsUnchanged(['created_at', 'rol']) && isValidUsuario(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /reservas/{reservaId} {
+      // Contiene PII (nombre, teléfono): todo el tráfico pasa por la API Express
+      allow read: if false;
+      allow create: if false && isAuthenticated() && isValidReserva(request.resource.data);
+      allow update: if false && isAuthenticated() && areImmutableFieldsUnchanged(['created_at']) && isValidReserva(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Default deny para cualquier otra colección o subcolección
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

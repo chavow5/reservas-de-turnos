@@ -1,6 +1,6 @@
 # ⚽ Sistema de Reservas de Turnos para Canchas y Complejos Deportivos
 
-Sistema moderno, optimizado y listo para producción para gestión y cobro de turnos de canchas de fútbol y deportes.
+Sistema moderno, optimizado y listo para producción para gestión y cobro de turnos de canchas de fútbol y deportes, con base de datos en **Firebase Cloud Firestore** y cobros con **Mercado Pago**.
 
 ## 🚀 Puesta en Marcha Rápida (Local)
 
@@ -8,8 +8,10 @@ Sistema moderno, optimizado y listo para producción para gestión y cobro de tu
 ```bash
 cd backend
 npm install
-# Copiar variables de entorno
+# Copiar variables de entorno y completar credenciales de Firebase Service Account
 cp .env.example .env
+# Inicializar colecciones y usuario administrador por defecto en Firestore
+npm run seed
 # Iniciar servidor
 npm start
 ```
@@ -28,6 +30,11 @@ npm run dev
 ```bash
 cd backend
 npm test
+```
+
+### 4. Desplegar reglas e índices de Firestore
+```bash
+npx -y firebase-tools@latest deploy --only firestore
 ```
 
 ---

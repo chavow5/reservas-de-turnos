@@ -3,6 +3,13 @@
         "titleBar.activeBackground": "#b3462c",
         "titleBar.inactiveBackground": "#b3462c",
         "titleBar.activeForeground": "#ffffff",
-        "titleBar.inactiveForeground": "#d9d9d9"
+        "titleBar.inactiveForeground": "#d9d9d9",
+        "activityBar.background": "#594905",
+        "statusBar.background": "#594905",
+        "statusBar.foreground": "#FEFBEC",
+        "statusBar.debuggingBackground": "#594905",
+        "statusBar.debuggingForeground": "#FEFBEC",
+        "statusBar.noFolderBackground": "#594905",
+        "statusBar.noFolderForeground": "#FEFBEC"
     }
 }

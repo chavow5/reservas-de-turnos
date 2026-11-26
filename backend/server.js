@@ -7,7 +7,13 @@ import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { MercadoPagoConfig, Preference, Payment } from 'mercadopago'
-import { createClient } from '@supabase/supabase-js'
+import {
+  getDb,
+  getNegocioDoc,
+  serializeDoc,
+  COLLECTIONS,
+  DEFAULT_NEGOCIO_DOC_ID
+} from './db/firebase.js'
 import { verifyAuth } from './middleware/auth.js'
 import { requireAdmin, requireColaboradorOrAdmin } from './middleware/roles.js'
 
@@ -32,19 +38,11 @@ app.use(cors({
 
 app.use(express.json())
 
-console.log('⚡ Servidor de Reservas Activo ⚡')
+console.log('⚡ Servidor de Reservas Activo (Firebase Cloud Firestore) ⚡')
 
 // ============================
-// CLIENTES EXTERNOS
+// CONFIGURACIÓN Y SECRETS
 // ============================
-const SUPABASE_FALLBACK_URL = 'https://bizozpwupwcaspgghjgp.supabase.co'
-const SUPABASE_FALLBACK_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJpem96cHd1cHdjYXNwZ2doamdwIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc2Njg3MDMwOSwiZXhwIjoyMDgyNDQ2MzA5fQ.mhqqc32nYlVCof4CbDWfCVJM_AcaE7Mm6w64gAk_N5g'
-
-const supabase = createClient(
-  process.env.SUPABASE_URL || SUPABASE_FALLBACK_URL,
-  process.env.SUPABASE_SERVICE_ROLE || SUPABASE_FALLBACK_KEY
-)
-
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-cambiar-en-produccion'
 const DEFAULT_MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN
 
@@ -124,7 +122,7 @@ export const normalizarHorarios = (raw) => {
   return DEFAULT_HORARIOS
 }
 
-// Persistencia local resiliente de canchas y horarios
+// Persistencia local de respaldo (para defaults cuando Firestore aún no tiene documento)
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const DATA_DIR = path.join(__dirname, 'data')
@@ -162,7 +160,7 @@ export const saveBusinessExtras = (data) => {
     fs.writeFileSync(EXTRAS_FILE, JSON.stringify(updated, null, 2), 'utf-8')
     return updated
   } catch (err) {
-    console.warn('Aviso guardando business_extras.json:', err.message)
+    // En entornos serverless (ej. Vercel) el sistema de archivos es solo lectura
     return {
       canchas: normalizarCanchas(data.canchas),
       horarios: normalizarHorarios(data.horarios)
@@ -176,8 +174,7 @@ const getMPClient = (customAccessToken) => {
   return new MercadoPagoConfig({ accessToken: token })
 }
 
-// Helpers para persistir y desempaquetar el teléfono del jugador de forma resiliente
-// (Funciona tanto si la columna `telefono` existe en Supabase como si aún no fue migrada)
+// Helpers para compatibilidad con nombres y teléfonos
 export const packNombreConTelefono = (nombre, telefono) => {
   const cleanNombre = String(nombre || '').replace(/\s*\[tel:[^\]]*\]/gi, '').trim()
   const cleanTel = String(telefono || '').trim()
@@ -202,46 +199,140 @@ export const unpackReservaTelefono = (row) => {
   }
 }
 
+// Helpers para leer y escribir configuración del negocio en Firestore
+const buildDefaultNegocio = (extras) => ({
+  id: DEFAULT_NEGOCIO_DOC_ID,
+  nombre: 'Cancha Fútbol',
+  telefono: '3804201334',
+  direccion: 'Av. San Martín 1234',
+  plan: 'pro',
+  activo: true,
+  monto_sena: 100,
+  precio_total: 100,
+  canchas: extras.canchas,
+  horarios: extras.horarios
+})
+
+const getNegocioWithExtras = async () => {
+  const extras = getBusinessExtras()
+  const { ref, data: negocio } = await getNegocioDoc()
+
+  if (!negocio) {
+    return {
+      ref,
+      exists: false,
+      negocio: buildDefaultNegocio(extras),
+      canchas: extras.canchas,
+      horarios: extras.horarios
+    }
+  }
+
+  const canchas = (negocio.canchas && Array.isArray(negocio.canchas) && negocio.canchas.length > 0)
+    ? normalizarCanchas(negocio.canchas)
+    : extras.canchas
+
+  const horarios = (negocio.horarios && Array.isArray(negocio.horarios) && negocio.horarios.length > 0)
+    ? normalizarHorarios(negocio.horarios)
+    : extras.horarios
+
+  return {
+    ref,
+    exists: true,
+    negocio,
+    canchas,
+    horarios
+  }
+}
+
+const persistNegocioFields = async (fields) => {
+  const { ref, exists, negocio } = await getNegocioWithExtras()
+  const nowIso = new Date().toISOString()
+
+  const payload = exists
+    ? { ...fields, updated_at: nowIso }
+    : {
+        nombre: 'Cancha Fútbol',
+        telefono: '3804201334',
+        direccion: 'Av. San Martín 1234',
+        plan: 'pro',
+        activo: true,
+        monto_sena: 100,
+        precio_total: 100,
+        canchas: negocio.canchas,
+        horarios: negocio.horarios,
+        created_at: nowIso,
+        updated_at: nowIso,
+        ...fields
+      }
+
+  await ref.set(payload, { merge: true })
+  const updatedSnap = await ref.get()
+  return serializeDoc(updatedSnap)
+}
+
 // ============================
 // GESTIÓN DE HOLDS (BLOQUEO TEMPORAL DE 3 MINUTOS)
 // ============================
 export const HOLD_EXPIRY_MS = 3 * 60 * 1000 // 3 minutos
 
+const isHoldDoc = (row) => {
+  if (!row) return false
+  return row.is_hold === true || String(row.payment_id || '').startsWith('hold_')
+}
+
+const getHoldExpiryTimestamp = (row) => {
+  if (!row) return 0
+  if (typeof row.hold_expires_at === 'number' && row.hold_expires_at > 0) {
+    return row.hold_expires_at
+  }
+  const parts = String(row.payment_id || '').split('_')
+  const parsed = Number(parts[1])
+  if (parsed && !isNaN(parsed)) return parsed
+  if (row.created_at) {
+    const createdMs = new Date(row.created_at).getTime()
+    if (!isNaN(createdMs)) return createdMs + HOLD_EXPIRY_MS
+  }
+  return 0
+}
+
+const isHoldExpired = (row, ahora = Date.now()) => {
+  if (!isHoldDoc(row) || row.pagado) return false
+  const exp = getHoldExpiryTimestamp(row)
+  return exp > 0 && ahora > exp
+}
+
 export const limpiarHoldsExpirados = async () => {
   try {
+    const db = getDb()
     const ahora = Date.now()
-    const { data: holds, error } = await supabase
-      .from('reservas')
-      .select('id, payment_id, created_at')
-      .ilike('payment_id', 'hold_%')
-      .eq('pagado', false)
 
-    if (error) {
-      console.warn('Aviso consultando holds para limpieza:', error.message)
-      return
+    const snapshot = await db
+      .collection(COLLECTIONS.RESERVAS)
+      .where('is_hold', '==', true)
+      .where('pagado', '==', false)
+      .get()
+
+    if (snapshot.empty) return
+
+    const refsAEliminar = []
+    for (const docSnap of snapshot.docs) {
+      const data = serializeDoc(docSnap)
+      if (isHoldExpired(data, ahora)) {
+        refsAEliminar.push(docSnap.ref)
+      }
     }
 
-    if (holds && holds.length > 0) {
-      const idsAEliminar = []
-      for (const h of holds) {
-        const parts = String(h.payment_id || '').split('_')
-        const expiracion = Number(parts[1])
-        if (expiracion && ahora > expiracion) {
-          idsAEliminar.push(h.id)
-        } else if (!expiracion && h.created_at) {
-          const diffMs = ahora - new Date(h.created_at).getTime()
-          if (diffMs > HOLD_EXPIRY_MS) {
-            idsAEliminar.push(h.id)
-          }
+    if (refsAEliminar.length > 0) {
+      // Firestore batch soporta hasta 500 operaciones por lote
+      for (let i = 0; i < refsAEliminar.length; i += 450) {
+        const chunk = refsAEliminar.slice(i, i + 450)
+        const batch = db.batch()
+        for (const ref of chunk) {
+          batch.delete(ref)
         }
+        await batch.commit()
       }
-
-      if (idsAEliminar.length > 0) {
-        const { error: delError } = await supabase.from('reservas').delete().in('id', idsAEliminar)
-        if (!delError) {
-          console.log(`🧹 ${idsAEliminar.length} holds de reserva expirados fueron liberados`)
-        }
-      }
+      console.log(`🧹 ${refsAEliminar.length} holds de reserva expirados fueron liberados`)
     }
   } catch (err) {
     console.warn('Error en limpiarHoldsExpirados:', err.message)
@@ -252,22 +343,6 @@ const holdCleanupTimer = setInterval(limpiarHoldsExpirados, 30 * 1000)
 if (holdCleanupTimer.unref) holdCleanupTimer.unref()
 
 // ============================
-// KEEP-ALIVE — Supabase (cada 4 días)
-// ============================
-const CUATRO_DIAS_MS = 4 * 24 * 60 * 60 * 1000
-
-const keepAliveTimer = setInterval(async () => {
-  try {
-    const { error } = await supabase.from('reservas').select('id').limit(1)
-    if (error) console.error('⚠️ Keep-alive Supabase error:', error.message)
-    else console.log('✅ Supabase keep-alive OK —', new Date().toISOString())
-  } catch (e) {
-    console.error('⚠️ Keep-alive excepción:', e.message)
-  }
-}, CUATRO_DIAS_MS)
-if (keepAliveTimer.unref) keepAliveTimer.unref()
-
-// ============================
 // HEALTH CHECK DE BASE DE DATOS
 // ============================
 app.get(['/api/health/db', '/health/db'], async (req, res) => {
@@ -275,25 +350,19 @@ app.get(['/api/health/db', '/health/db'], async (req, res) => {
   const TIMEOUT_MS = 5000
 
   try {
-    const queryPromise = supabase.from('reservas').select('id').limit(1)
+    const db = getDb()
+    const queryPromise = db.collection(COLLECTIONS.RESERVAS).limit(1).get()
     const timeoutPromise = new Promise((_, reject) =>
       setTimeout(() => reject(new Error('Timeout: La base de datos tardó más de 5s')), TIMEOUT_MS)
     )
 
-    const result = await Promise.race([queryPromise, timeoutPromise])
+    await Promise.race([queryPromise, timeoutPromise])
     const tiempoMs = Date.now() - startTime
-
-    if (result.error && !result.error.message.includes('schema cache')) {
-      return res.status(503).json({
-        activa: false,
-        tiempoMs,
-        error: result.error.message
-      })
-    }
 
     res.json({
       activa: true,
       tiempoMs,
+      provider: 'firebase-firestore',
       timestamp: new Date().toISOString()
     })
   } catch (e) {
@@ -302,6 +371,7 @@ app.get(['/api/health/db', '/health/db'], async (req, res) => {
     res.status(503).json({
       activa: false,
       tiempoMs,
+      provider: 'firebase-firestore',
       error: e.message
     })
   }
@@ -309,9 +379,9 @@ app.get(['/api/health/db', '/health/db'], async (req, res) => {
 
 app.get(['/api/health', '/health'], async (req, res) => {
   try {
-    const { error } = await supabase.from('reservas').select('id').limit(1)
-    if (error) return res.status(500).json({ status: 'error', db: error.message })
-    res.json({ status: 'ok', timestamp: new Date().toISOString() })
+    const db = getDb()
+    await db.collection(COLLECTIONS.RESERVAS).limit(1).get()
+    res.json({ status: 'ok', provider: 'firebase-firestore', timestamp: new Date().toISOString() })
   } catch (e) {
     res.status(500).json({ status: 'error', message: e.message })
   }
@@ -342,53 +412,17 @@ app.get(['/api/config', '/config'], async (req, res) => {
       return res.json(cachedConfig)
     }
 
-    let negocio = null
-    const selectColsBasic = 'id, nombre, telefono, direccion, plan, activo, monto_sena, precio_total, mp_access_token'
-    const selectColsWithExtras = `${selectColsBasic}, canchas, horarios`
+    const { negocio, canchas, horarios } = await getNegocioWithExtras()
 
-    let resSup = await supabase
-      .from('negocios')
-      .select(selectColsWithExtras)
-      .limit(1)
-      .maybeSingle()
-
-    if (resSup.error) {
-      resSup = await supabase
-        .from('negocios')
-        .select(selectColsBasic)
-        .limit(1)
-        .maybeSingle()
-    }
-    negocio = resSup?.data
-
-    const extras = getBusinessExtras()
-
-    if (!negocio) {
-      negocio = {
-        id: '1',
-        nombre: 'Cancha Fútbol',
-        telefono: '3804201334',
-        direccion: 'Av. San Martín 1234',
-        activo: true,
-        monto_sena: 100,
-        precio_total: 100
-      }
-    }
-
-    const canchasFinales = (negocio?.canchas && Array.isArray(negocio.canchas) && negocio.canchas.length > 0)
-      ? normalizarCanchas(negocio.canchas)
-      : extras.canchas
-
-    const horariosFinales = (negocio?.horarios && Array.isArray(negocio.horarios) && negocio.horarios.length > 0)
-      ? normalizarHorarios(negocio.horarios)
-      : extras.horarios
+    // No exponer el access token secreto de Mercado Pago en el endpoint público
+    const { mp_access_token: _secretToken, ...publicNegocio } = negocio
 
     const responsePayload = {
-      ...negocio,
-      telefono: negocio.telefono || '3804201334',
-      direccion: negocio.direccion || '',
-      canchas: canchasFinales,
-      horarios: horariosFinales
+      ...publicNegocio,
+      telefono: publicNegocio.telefono || '3804201334',
+      direccion: publicNegocio.direccion || '',
+      canchas,
+      horarios
     }
 
     cachedConfig = responsePayload
@@ -409,38 +443,24 @@ app.get(['/api/turnos-ocupados', '/turnos-ocupados'], async (req, res) => {
   try {
     await limpiarHoldsExpirados()
 
-    let query = supabase
-      .from('reservas')
-      .select('fecha, hora, cancha, estado_pago, pagado, payment_id')
+    const db = getDb()
+    let query = db.collection(COLLECTIONS.RESERVAS)
+    if (desde) query = query.where('fecha', '>=', String(desde))
+    if (hasta) query = query.where('fecha', '<=', String(hasta))
 
-    if (desde) query = query.gte('fecha', desde)
-    if (hasta) query = query.lte('fecha', hasta)
-
-    const { data, error } = await query
-
-    if (error) {
-      console.error('Error al consultar turnos ocupados:', error)
-      return res.status(500).json({ error: error.message })
-    }
-
+    const snapshot = await query.get()
     const ahora = Date.now()
-    const ocupados = (data || [])
-      .filter(r => {
-        // Filtrar holds que ya hayan superado su timestamp de expiración
-        if (String(r.payment_id || '').startsWith('hold_') && !r.pagado) {
-          const parts = String(r.payment_id).split('_')
-          const exp = Number(parts[1])
-          if (exp && ahora > exp) return false
-        }
-        return true
-      })
+
+    const ocupados = snapshot.docs
+      .map(serializeDoc)
+      .filter(r => !isHoldExpired(r, ahora))
       .map(r => ({
         fecha: r.fecha,
         hora: r.hora,
         cancha: r.cancha,
         estado_pago: r.estado_pago,
         pagado: r.pagado,
-        en_proceso: String(r.payment_id || '').startsWith('hold_') && !r.pagado
+        en_proceso: isHoldDoc(r) && !r.pagado
       }))
 
     res.json(ocupados)
@@ -496,14 +516,11 @@ app.post(['/api/create-preference', '/create-preference'], async (req, res) => {
     let montoSena = 100
     let nombreNegocio = 'Reserva Cancha'
 
-    const { data: neg } = await supabase
-      .from('negocios')
-      .select('id, nombre, mp_access_token, monto_sena, activo')
-      .limit(1)
-      .maybeSingle()
-
+    const { data: neg } = await getNegocioDoc()
     if (neg) {
-      if (!neg.activo) return res.status(403).json({ error: 'El negocio se encuentra suspendido o inactivo' })
+      if (neg.activo === false) {
+        return res.status(403).json({ error: 'El negocio se encuentra suspendido o inactivo' })
+      }
       nombreNegocio = neg.nombre || nombreNegocio
       if (neg.mp_access_token) mpAccessToken = neg.mp_access_token
       if (neg.monto_sena) montoSena = Number(neg.monto_sena)
@@ -511,85 +528,85 @@ app.post(['/api/create-preference', '/create-preference'], async (req, res) => {
 
     if (!mpAccessToken) {
       return res.status(400).json({
-        error: `El negocio aún no ha configurado sus credenciales de Mercado Pago. Configúrelas en el panel de administración.`
+        error: 'El negocio aún no ha configurado sus credenciales de Mercado Pago. Configúrelas en el panel de administración.'
       })
     }
 
-    // Verificar disponibilidad exacta
-    const { data: existingSlots } = await supabase
-      .from('reservas')
-      .select('id, pagado, estado_pago, payment_id, created_at')
-      .eq('fecha', fecha)
-      .eq('hora', hora)
-      .eq('cancha', canchaFinal)
-
-    if (existingSlots && existingSlots.length > 0) {
-      // 1. ¿Está ocupado por reserva ya confirmada?
-      const slotConfirmado = existingSlots.find(s =>
-        s.pagado === true ||
-        ['pagado', 'señado'].includes(s.estado_pago) ||
-        !String(s.payment_id || '').startsWith('hold_')
-      )
-      if (slotConfirmado) {
-        return res.status(400).json({ error: 'El turno ya se encuentra reservado.' })
-      }
-
-      // 2. ¿Hay un hold activo?
-      const holdActivo = existingSlots.find(s => String(s.payment_id || '').startsWith('hold_') && !s.pagado)
-      if (holdActivo) {
-        const parts = String(holdActivo.payment_id).split('_')
-        const expTime = Number(parts[1])
-        if (expTime && Date.now() < expTime) {
-          const minutosRestantes = Math.max(1, Math.ceil((expTime - Date.now()) / 60000))
-          return res.status(400).json({
-            error: `El turno está siendo reservado y abonado por otro jugador en este momento. Si no completa el pago, se liberará en aprox. ${minutosRestantes} minutos.`
-          })
-        }
-      }
-    }
-
+    const db = getDb()
     const externalReference = `RES-${Date.now()}`
     const expiryTimestamp = Date.now() + HOLD_EXPIRY_MS // 3 minutos
     const holdPaymentId = `hold_${expiryTimestamp}_${externalReference}`
 
-    // Bloquear temporalmente el turno en base de datos (HOLD)
-    const { data: insertedHold, error: holdError } = await supabase
-      .from('reservas')
-      .insert([{
-        nombre: `[En proceso de pago] ${packNombreConTelefono(trimmedNombre, trimmedTelefono)}`,
-        fecha,
-        hora,
-        cancha: canchaFinal,
-        pagado: false,
-        estado_pago: 'sin_pago',
-        payment_id: holdPaymentId,
-        monto_pagado: 0
-      }])
-      .select()
+    // Verificación atómica de disponibilidad + creación de HOLD en transacción Firestore
+    const slotQuery = db
+      .collection(COLLECTIONS.RESERVAS)
+      .where('fecha', '==', fecha)
+      .where('hora', '==', hora)
+      .where('cancha', '==', canchaFinal)
 
-    if (holdError || !insertedHold?.[0]) {
-      console.error('❌ Error creando hold de reserva:', holdError)
-      return res.status(500).json({ error: 'No se pudo reservar temporalmente el turno.' })
-    }
+    try {
+      holdRowId = await db.runTransaction(async (tx) => {
+        const existingSnap = await tx.get(slotQuery)
+        const ahora = Date.now()
+        const existingSlots = existingSnap.docs.map(d => ({ ref: d.ref, ...serializeDoc(d) }))
 
-    holdRowId = insertedHold[0].id
+        if (existingSlots.length > 0) {
+          // 1. ¿Está ocupado por reserva ya confirmada?
+          const slotConfirmado = existingSlots.find(s =>
+            s.pagado === true ||
+            ['pagado', 'señado'].includes(s.estado_pago) ||
+            !isHoldDoc(s)
+          )
+          if (slotConfirmado) {
+            const conflictErr = new Error('El turno ya se encuentra reservado.')
+            conflictErr.statusCode = 400
+            throw conflictErr
+          }
 
-    // Doble verificación de concurrencia: si dos personas insertaron a la vez, sobrevive la primera
-    const { data: concurrencyCheck } = await supabase
-      .from('reservas')
-      .select('id, created_at')
-      .eq('fecha', fecha)
-      .eq('hora', hora)
-      .eq('cancha', canchaFinal)
-      .order('created_at', { ascending: true })
+          // 2. ¿Hay un hold activo?
+          const holdActivo = existingSlots.find(s => isHoldDoc(s) && !s.pagado && !isHoldExpired(s, ahora))
+          if (holdActivo) {
+            const expTime = getHoldExpiryTimestamp(holdActivo)
+            const minutosRestantes = Math.max(1, Math.ceil((expTime - ahora) / 60000))
+            const holdErr = new Error(
+              `El turno está siendo reservado y abonado por otro jugador en este momento. Si no completa el pago, se liberará en aprox. ${minutosRestantes} minutos.`
+            )
+            holdErr.statusCode = 400
+            throw holdErr
+          }
 
-    if (concurrencyCheck && concurrencyCheck.length > 1) {
-      if (concurrencyCheck[0].id !== holdRowId) {
-        await supabase.from('reservas').delete().eq('id', holdRowId)
-        return res.status(400).json({
-          error: 'El turno acaba de ser tomado por otro usuario hace un instante. Por favor elija otro turno.'
+          // 3. Eliminar holds expirados que pudieran seguir en este slot
+          for (const expired of existingSlots) {
+            if (isHoldExpired(expired, ahora)) {
+              tx.delete(expired.ref)
+            }
+          }
+        }
+
+        const holdRef = db.collection(COLLECTIONS.RESERVAS).doc()
+        tx.set(holdRef, {
+          nombre: `[En proceso de pago] ${trimmedNombre}`,
+          telefono: trimmedTelefono,
+          fecha,
+          hora,
+          cancha: canchaFinal,
+          pagado: false,
+          estado_pago: 'sin_pago',
+          payment_id: holdPaymentId,
+          is_hold: true,
+          hold_expires_at: expiryTimestamp,
+          monto_pagado: 0,
+          creado_por: 'Cliente (En proceso)',
+          created_at: new Date().toISOString()
         })
+
+        return holdRef.id
+      })
+    } catch (txErr) {
+      if (txErr.statusCode === 400) {
+        return res.status(400).json({ error: txErr.message })
       }
+      throw txErr
     }
 
     const client = getMPClient(mpAccessToken)
@@ -621,7 +638,7 @@ app.post(['/api/create-preference', '/create-preference'], async (req, res) => {
     const telParam = trimmedTelefono ? `&telefono=${encodeURIComponent(trimmedTelefono)}` : ''
     const successUrl = `${baseUrl}/success?nombre=${encodeURIComponent(trimmedNombre)}${telParam}&fecha=${fecha}&hora=${hora}&cancha=${canchaFinal}&external_reference=${externalReference}${localRedirectParam}`
 
-    let notificationUrl = process.env.WEBHOOK_URL || (process.env.BACKEND_URL ? `${process.env.BACKEND_URL.replace(/\/$/, '')}/webhook` : 'https://reservas-de-turnos.onrender.com/webhook')
+    let notificationUrl = process.env.WEBHOOK_URL || (process.env.BACKEND_URL ? `${process.env.BACKEND_URL.replace(/\/$/, '')}/webhook` : 'https://reservas-de-turnos.vercel.app/api/webhook')
     if (!notificationUrl.startsWith('https://')) {
       notificationUrl = 'https://reservas-de-turnos.vercel.app/api/webhook'
     }
@@ -676,7 +693,11 @@ app.post(['/api/create-preference', '/create-preference'], async (req, res) => {
   } catch (error) {
     console.error('❌ Error create-preference:', error)
     if (holdRowId) {
-      await supabase.from('reservas').delete().eq('id', holdRowId)
+      try {
+        await getDb().collection(COLLECTIONS.RESERVAS).doc(holdRowId).delete()
+      } catch (cleanupErr) {
+        console.warn('Error liberando hold fallido:', cleanupErr.message)
+      }
     }
     const errorMsg = error?.message || error?.cause?.description || 'Error al procesar la reserva'
     res.status(500).json({ error: errorMsg, message: errorMsg })
@@ -728,11 +749,7 @@ app.post(['/api/webhook', '/webhook'], async (req, res) => {
     let mpPayment = null
     try {
       let mpToken = DEFAULT_MP_ACCESS_TOKEN
-      const { data: neg } = await supabase
-        .from('negocios')
-        .select('mp_access_token')
-        .limit(1)
-        .maybeSingle()
+      const { data: neg } = await getNegocioDoc()
       if (neg?.mp_access_token) {
         mpToken = neg.mp_access_token
       }
@@ -753,101 +770,100 @@ app.post(['/api/webhook', '/webhook'], async (req, res) => {
     }
 
     const { nombre, telefono, fecha, hora, cancha, monto_sena, external_reference, hold_id } = mpPayment.metadata || {}
-    const canchaFinal = cancha || '1'
+    const canchaFinal = String(cancha || '1')
     const externalRef = external_reference || mpPayment.external_reference
+    const db = getDb()
 
     // Verificar si ya existe por payment_id
-    const { data: existingByPid } = await supabase
-      .from('reservas')
-      .select('id')
-      .eq('payment_id', String(paymentId))
+    const existingByPidSnap = await db
+      .collection(COLLECTIONS.RESERVAS)
+      .where('payment_id', '==', String(paymentId))
       .limit(1)
+      .get()
 
-    if (existingByPid && existingByPid.length > 0) {
+    if (!existingByPidSnap.empty) {
       console.log('⚠️ Reserva ya existía por payment_id en webhook:', paymentId)
       return res.sendStatus(200)
     }
 
     // Buscar si hay hold o reserva existente para ese slot
-    const { data: existingSlots } = await supabase
-      .from('reservas')
-      .select('*')
-      .eq('fecha', fecha)
-      .eq('hora', hora)
-      .eq('cancha', canchaFinal)
+    const existingSlotsSnap = await db
+      .collection(COLLECTIONS.RESERVAS)
+      .where('fecha', '==', fecha)
+      .where('hora', '==', hora)
+      .where('cancha', '==', canchaFinal)
+      .get()
+
+    const existingSlots = existingSlotsSnap.docs.map(d => ({ ref: d.ref, ...serializeDoc(d) }))
 
     // 1. Buscar si hay un HOLD correspondiente a esta operación
-    const holdSlot = existingSlots?.find(s =>
-      String(s.payment_id || '').startsWith('hold_') &&
-      (!externalRef || String(s.payment_id).includes(externalRef))
-    ) || (hold_id ? existingSlots?.find(s => s.id === hold_id) : null)
+    const holdSlot = existingSlots.find(s =>
+      isHoldDoc(s) &&
+      (!externalRef || String(s.payment_id || '').includes(externalRef))
+    ) || (hold_id ? existingSlots.find(s => s.id === hold_id) : null)
 
     if (holdSlot) {
       const unpackedHold = unpackReservaTelefono(holdSlot)
       const cleanHoldNombre = unpackedHold.nombre.replace(/^\[En proceso de pago\]\s*/, '')
-      const finalTel = telefono || unpackedHold.telefono || ''
-      const { error: updateErr } = await supabase
-        .from('reservas')
-        .update({
-          nombre: packNombreConTelefono(nombre || cleanHoldNombre, finalTel),
-          pagado: true,
-          estado_pago: 'señado',
-          monto_pagado: monto_sena || mpPayment.transaction_amount || 100,
-          payment_id: String(paymentId)
-        })
-        .eq('id', holdSlot.id)
-
-      if (updateErr) {
-        console.error('Error actualizando hold en webhook:', updateErr)
-      } else {
-        console.log('✅ Hold convertido a reserva confirmada en webhook:', paymentId)
-      }
+      const finalTel = String(telefono || unpackedHold.telefono || '').trim()
+      await holdSlot.ref.update({
+        nombre: String(nombre || cleanHoldNombre).trim(),
+        telefono: finalTel,
+        pagado: true,
+        estado_pago: 'señado',
+        monto_pagado: Number(monto_sena || mpPayment.transaction_amount || 100),
+        payment_id: String(paymentId),
+        is_hold: false,
+        hold_expires_at: null,
+        creado_por: 'Cliente (Online - Mercado Pago)'
+      })
+      console.log('✅ Hold convertido a reserva confirmada en webhook:', paymentId)
       return res.sendStatus(200)
     }
 
     // 2. Si ya está ocupado por otra persona con otro pago confirmado -> CONFLICTO DE DOBLE RESERVA
-    const confirmedSlot = existingSlots?.find(s =>
+    const confirmedSlot = existingSlots.find(s =>
       s.pagado === true &&
-      !String(s.payment_id || '').startsWith('hold_') &&
+      !isHoldDoc(s) &&
       s.payment_id !== String(paymentId)
     )
 
     if (confirmedSlot) {
       console.error('🚨 ALERTA: Doble reserva detectada en webhook. Ya existía reserva:', confirmedSlot.id, 'Nuevo pago:', paymentId)
-      await supabase.from('reservas').insert([{
-        nombre: packNombreConTelefono(`[CONFLICTO PAGO DUPLICADO] ${nombre}`, telefono),
+      await db.collection(COLLECTIONS.RESERVAS).add({
+        nombre: `[CONFLICTO PAGO DUPLICADO] ${String(nombre || '').trim()}`,
+        telefono: String(telefono || '').trim(),
         fecha,
         hora,
         cancha: canchaFinal,
         pagado: true,
         estado_pago: 'señado',
-        monto_pagado: monto_sena || mpPayment.transaction_amount || 100,
-        payment_id: `conflict_${paymentId}`
-      }])
+        monto_pagado: Number(monto_sena || mpPayment.transaction_amount || 100),
+        payment_id: `conflict_${paymentId}`,
+        is_hold: false,
+        creado_por: '⚠️ CONFLICTO DUPLICADO (Mercado Pago)',
+        created_at: new Date().toISOString()
+      })
       return res.sendStatus(200)
     }
 
     // 3. Si no existía hold ni reserva confirmada, insertar normal
-    const { error: insertError } = await supabase
-      .from('reservas')
-      .insert([
-        {
-          nombre: packNombreConTelefono(nombre, telefono),
-          fecha,
-          hora,
-          cancha: canchaFinal,
-          pagado: true,
-          estado_pago: 'señado',
-          monto_pagado: monto_sena || mpPayment.transaction_amount || 100,
-          payment_id: String(paymentId)
-        }
-      ])
+    await db.collection(COLLECTIONS.RESERVAS).add({
+      nombre: String(nombre || '').trim(),
+      telefono: String(telefono || '').trim(),
+      fecha,
+      hora,
+      cancha: canchaFinal,
+      pagado: true,
+      estado_pago: 'señado',
+      monto_pagado: Number(monto_sena || mpPayment.transaction_amount || 100),
+      payment_id: String(paymentId),
+      is_hold: false,
+      creado_por: 'Cliente (Online - Mercado Pago)',
+      created_at: new Date().toISOString()
+    })
 
-    if (insertError) {
-      console.error('Error insertando reserva desde webhook:', insertError)
-    } else {
-      console.log('✅ Reserva creada por webhook con éxito')
-    }
+    console.log('✅ Reserva creada por webhook con éxito')
     res.sendStatus(200)
   } catch (error) {
     console.error('Webhook error:', error)
@@ -885,29 +901,30 @@ app.post(['/api/confirmar-pago', '/confirmar-pago'], async (req, res) => {
     }
 
     const canchaFinal = String(cancha || '1')
+    const db = getDb()
 
     // 1. Idempotencia: Verificar si ya existe reserva confirmada por payment_id
     if (pid) {
-      const { data: existingByPid } = await supabase
-        .from('reservas')
-        .select('*')
-        .eq('payment_id', pid)
+      const existingByPidSnap = await db
+        .collection(COLLECTIONS.RESERVAS)
+        .where('payment_id', '==', pid)
         .limit(1)
+        .get()
 
-      if (existingByPid && existingByPid.length > 0) {
+      if (!existingByPidSnap.empty) {
         console.log('✅ Pago ya registrado previamente (idempotente):', pid)
-        return res.json({ ok: true, ya_registrada: true, reserva: unpackReservaTelefono(existingByPid[0]) })
+        return res.json({
+          ok: true,
+          ya_registrada: true,
+          reserva: unpackReservaTelefono(serializeDoc(existingByPidSnap.docs[0]))
+        })
       }
     }
 
     // Obtener monto_sena
     let montoSena = 100
     try {
-      const { data: neg } = await supabase
-        .from('negocios')
-        .select('monto_sena')
-        .limit(1)
-        .maybeSingle()
+      const { data: neg } = await getNegocioDoc()
       if (neg && typeof neg.monto_sena === 'number') {
         montoSena = neg.monto_sena
       }
@@ -916,45 +933,48 @@ app.post(['/api/confirmar-pago', '/confirmar-pago'], async (req, res) => {
     }
 
     // 2. Buscar si hay slots existentes en esa fecha/hora/cancha
-    const { data: existingSlots } = await supabase
-      .from('reservas')
-      .select('*')
-      .eq('fecha', fecha)
-      .eq('hora', hora)
-      .eq('cancha', canchaFinal)
+    const existingSlotsSnap = await db
+      .collection(COLLECTIONS.RESERVAS)
+      .where('fecha', '==', fecha)
+      .where('hora', '==', hora)
+      .where('cancha', '==', canchaFinal)
+      .get()
+
+    const existingSlots = existingSlotsSnap.docs.map(d => ({ ref: d.ref, ...serializeDoc(d) }))
 
     // Buscar si hay un HOLD correspondiente a esta operación
-    const holdSlot = existingSlots?.find(s =>
-      String(s.payment_id || '').startsWith('hold_') &&
-      (!external_reference || String(s.payment_id).includes(external_reference))
+    const holdSlot = existingSlots.find(s =>
+      isHoldDoc(s) &&
+      (!external_reference || String(s.payment_id || '').includes(external_reference))
     )
 
     if (holdSlot) {
       const unpackedHold = unpackReservaTelefono(holdSlot)
-      const finalTel = telefono || unpackedHold.telefono || ''
-      const { data: updated, error: updErr } = await supabase
-        .from('reservas')
-        .update({
-          nombre: packNombreConTelefono(String(nombre).trim(), finalTel),
-          pagado: true,
-          estado_pago: 'señado',
-          monto_pagado: montoSena,
-          payment_id: pid || `mp_${Date.now()}`
-        })
-        .eq('id', holdSlot.id)
-        .select()
-
-      if (!updErr && updated?.[0]) {
-        console.log('🎉 Hold convertido a reserva confirmada vía confirmar-pago:', updated[0].id)
-        return res.json({ ok: true, reserva: unpackReservaTelefono(updated[0]) })
+      const finalTel = String(telefono || unpackedHold.telefono || '').trim()
+      const updatePayload = {
+        nombre: String(nombre).trim(),
+        telefono: finalTel,
+        pagado: true,
+        estado_pago: 'señado',
+        monto_pagado: montoSena,
+        payment_id: pid || `mp_${Date.now()}`,
+        is_hold: false,
+        hold_expires_at: null,
+        creado_por: 'Cliente (Online - Mercado Pago)'
       }
+      await holdSlot.ref.update(updatePayload)
+      const updatedSnap = await holdSlot.ref.get()
+      const updatedReserva = serializeDoc(updatedSnap)
+
+      console.log('🎉 Hold convertido a reserva confirmada vía confirmar-pago:', updatedReserva.id)
+      return res.json({ ok: true, reserva: unpackReservaTelefono(updatedReserva) })
     }
 
     // Verificar si ya está ocupado por OTRA persona con OTRO pago confirmado
-    const slotOcupadoPorOtro = existingSlots?.find(s =>
+    const slotOcupadoPorOtro = existingSlots.find(s =>
       s.pagado === true &&
       s.payment_id !== pid &&
-      !String(s.payment_id || '').startsWith('hold_')
+      !isHoldDoc(s)
     )
 
     if (slotOcupadoPorOtro) {
@@ -967,16 +987,20 @@ app.post(['/api/confirmar-pago', '/confirmar-pago'], async (req, res) => {
       })
 
       // Registrar el pago duplicado para que el administrador lo vea inmediatamente en su panel
-      await supabase.from('reservas').insert([{
-        nombre: packNombreConTelefono(`[CONFLICTO PAGO DUPLICADO] ${nombre}`, telefono),
+      await db.collection(COLLECTIONS.RESERVAS).add({
+        nombre: `[CONFLICTO PAGO DUPLICADO] ${String(nombre).trim()}`,
+        telefono: String(telefono || '').trim(),
         fecha,
         hora,
         cancha: canchaFinal,
         pagado: true,
         estado_pago: 'señado',
         monto_pagado: montoSena,
-        payment_id: `conflict_${pid}`
-      }])
+        payment_id: `conflict_${pid}`,
+        is_hold: false,
+        creado_por: '⚠️ CONFLICTO DUPLICADO (Mercado Pago)',
+        created_at: new Date().toISOString()
+      })
 
       return res.status(409).json({
         ok: false,
@@ -994,28 +1018,25 @@ app.post(['/api/confirmar-pago', '/confirmar-pago'], async (req, res) => {
 
     // 3. Si no existía ni hold ni reserva previa, insertar nueva reserva
     const nuevaReserva = {
-      nombre: packNombreConTelefono(String(nombre).trim(), telefono),
+      nombre: String(nombre).trim(),
+      telefono: String(telefono || '').trim(),
       fecha,
       hora,
       cancha: canchaFinal,
       pagado: true,
       estado_pago: 'señado',
       monto_pagado: montoSena,
-      payment_id: pid || `mp_${Date.now()}`
+      payment_id: pid || `mp_${Date.now()}`,
+      is_hold: false,
+      creado_por: 'Cliente (Online - Mercado Pago)',
+      created_at: new Date().toISOString()
     }
 
-    let { data: inserted, error: insertError } = await supabase
-      .from('reservas')
-      .insert([nuevaReserva])
-      .select()
+    const insertedRef = await db.collection(COLLECTIONS.RESERVAS).add(nuevaReserva)
+    const insertedReserva = { id: insertedRef.id, ...nuevaReserva }
 
-    if (insertError) {
-      console.error('❌ Error final al guardar reserva confirmada:', insertError)
-      return res.status(500).json({ error: 'Error guardando reserva: ' + insertError.message })
-    }
-
-    console.log('🎉 Reserva online Mercado Pago confirmada y guardada con éxito:', inserted?.[0]?.id)
-    return res.json({ ok: true, reserva: unpackReservaTelefono(inserted?.[0]) })
+    console.log('🎉 Reserva online Mercado Pago confirmada y guardada con éxito:', insertedReserva.id)
+    return res.json({ ok: true, reserva: unpackReservaTelefono(insertedReserva) })
   } catch (error) {
     console.error('❌ Error en /api/confirmar-pago:', error)
     return res.status(500).json({ error: error.message || 'Error confirmando el pago' })
@@ -1034,15 +1055,29 @@ app.post(['/api/admin/login', '/admin/login'], async (req, res) => {
   }
 
   try {
-    // 1. Buscar usuario en tabla usuarios
+    // 1. Buscar usuario en colección usuarios
     if (email) {
-      const { data: usuario, error: userErr } = await supabase
-        .from('usuarios')
-        .select('id, email, password, nombre, rol, activo')
-        .eq('email', email)
-        .single()
+      const db = getDb()
+      const cleanEmail = String(email).trim()
+      const lowerEmail = cleanEmail.toLowerCase()
 
-      if (!userErr && usuario) {
+      let userSnap = await db
+        .collection(COLLECTIONS.USUARIOS)
+        .where('email', '==', lowerEmail)
+        .limit(1)
+        .get()
+
+      if (userSnap.empty && lowerEmail !== cleanEmail) {
+        userSnap = await db
+          .collection(COLLECTIONS.USUARIOS)
+          .where('email', '==', cleanEmail)
+          .limit(1)
+          .get()
+      }
+
+      if (!userSnap.empty) {
+        const usuario = serializeDoc(userSnap.docs[0])
+
         if (!usuario.activo) {
           return res.status(403).json({ error: 'Usuario inactivo o suspendido' })
         }
@@ -1116,20 +1151,17 @@ app.get(['/api/admin/reservas', '/admin/reservas'], verifyAuth, async (req, res)
   try {
     await limpiarHoldsExpirados()
 
-    const { data, error } = await supabase
-      .from('reservas')
-      .select('*')
-      .order('fecha', { ascending: true })
+    const db = getDb()
+    const snapshot = await db
+      .collection(COLLECTIONS.RESERVAS)
+      .orderBy('fecha', 'asc')
+      .get()
 
-    if (error) {
-      console.error('Error obteniendo reservas:', error)
-      return res.status(500).json({ error: error.message })
-    }
-
-    const enriched = (data || [])
+    const enriched = snapshot.docs
+      .map(serializeDoc)
       .filter(r => {
         // Excluir holds temporales que aún no se hayan abonado
-        if (String(r.payment_id || '').startsWith('hold_') && !r.pagado) {
+        if (isHoldDoc(r) && !r.pagado) {
           return false
         }
         return true
@@ -1177,26 +1209,29 @@ app.get(['/api/admin/reservas', '/admin/reservas'], verifyAuth, async (req, res)
 // POST — Crear reserva manual
 app.post(['/api/admin/reservas', '/admin/reservas'], verifyAuth, requireColaboradorOrAdmin, async (req, res) => {
   const { nombre, telefono, fecha, hora, cancha, pagado, estado_pago, monto_pagado } = req.body
-  const canchaFinal = cancha || '1'
+  const canchaFinal = String(cancha || '1')
   const finalEstadoPago = estado_pago || (pagado ? 'pagado' : 'sin_pago')
   const finalPagado = ['pagado', 'señado'].includes(finalEstadoPago)
-  const packedNombre = packNombreConTelefono(nombre, telefono)
+  const cleanNombre = String(nombre || '').replace(/\s*\[tel:[^\]]*\]/gi, '').trim()
+  const cleanTelefono = String(telefono || '').trim()
 
   try {
-    const { data: existing, error: errCheck } = await supabase
-      .from('reservas')
-      .select('id')
-      .eq('fecha', fecha)
-      .eq('hora', hora)
-      .eq('cancha', canchaFinal)
-      .limit(1)
+    await limpiarHoldsExpirados()
+    const db = getDb()
 
-    if (errCheck) {
-      console.error('Error verificando disponibilidad:', errCheck)
-      return res.status(500).json({ error: errCheck.message })
-    }
+    const existingSnap = await db
+      .collection(COLLECTIONS.RESERVAS)
+      .where('fecha', '==', fecha)
+      .where('hora', '==', hora)
+      .where('cancha', '==', canchaFinal)
+      .get()
 
-    if (existing && existing.length > 0) {
+    const ahora = Date.now()
+    const ocupadosActivos = existingSnap.docs
+      .map(serializeDoc)
+      .filter(r => !isHoldExpired(r, ahora))
+
+    if (ocupadosActivos.length > 0) {
       return res.status(400).json({ error: 'El turno ya se encuentra ocupado para esa fecha, hora y cancha.' })
     }
 
@@ -1204,70 +1239,23 @@ app.post(['/api/admin/reservas', '/admin/reservas'], verifyAuth, requireColabora
     const safeUserTag = encodeURIComponent(usuarioCreador)
     const paymentId = `manual_${Date.now()}_by_${safeUserTag}`
 
-    let inserted = null
-    const { data: insData, error: insertError } = await supabase
-      .from('reservas')
-      .insert([{
-        nombre: packedNombre,
-        fecha,
-        hora,
-        cancha: canchaFinal,
-        pagado: finalPagado,
-        estado_pago: finalEstadoPago,
-        monto_pagado: monto_pagado || 0,
-        payment_id: paymentId,
-        creado_por: usuarioCreador
-      }])
-      .select()
-      .single()
-
-    if (insertError) {
-      console.warn('Error insertando con creado_por, reintentando fallback:', insertError.message)
-      const { data: insFallback, error: errFallback } = await supabase
-        .from('reservas')
-        .insert([{
-          nombre: packedNombre,
-          fecha,
-          hora,
-          cancha: canchaFinal,
-          pagado: finalPagado,
-          estado_pago: finalEstadoPago,
-          monto_pagado: monto_pagado || 0,
-          payment_id: paymentId
-        }])
-        .select()
-        .single()
-
-      if (errFallback) {
-        console.error('Error insertando fallback reserva admin:', errFallback)
-        await supabase.from('reservas').insert([{
-          nombre: packedNombre,
-          fecha,
-          hora,
-          cancha: canchaFinal,
-          pagado: finalPagado,
-          payment_id: paymentId
-        }])
-      }
-
-      inserted = insFallback || {
-        nombre: packedNombre,
-        fecha,
-        hora,
-        cancha: canchaFinal,
-        pagado: finalPagado,
-        estado_pago: finalEstadoPago,
-        monto_pagado: monto_pagado || 0,
-        payment_id: paymentId,
-        creado_por: usuarioCreador
-      }
-    } else {
-      inserted = insData
+    const nuevaReserva = {
+      nombre: cleanNombre,
+      telefono: cleanTelefono,
+      fecha,
+      hora,
+      cancha: canchaFinal,
+      pagado: finalPagado,
+      estado_pago: finalEstadoPago,
+      monto_pagado: Number(monto_pagado) || 0,
+      payment_id: paymentId,
+      is_hold: false,
+      creado_por: usuarioCreador,
+      created_at: new Date().toISOString()
     }
 
-    if (inserted && !inserted.creado_por) {
-      inserted.creado_por = usuarioCreador
-    }
+    const docRef = await db.collection(COLLECTIONS.RESERVAS).add(nuevaReserva)
+    const inserted = { id: docRef.id, ...nuevaReserva }
 
     res.json({ ok: true, reserva: unpackReservaTelefono(inserted) })
   } catch (err) {
@@ -1280,22 +1268,33 @@ app.post(['/api/admin/reservas', '/admin/reservas'], verifyAuth, requireColabora
 app.put(['/api/admin/reservas/:id', '/admin/reservas/:id'], verifyAuth, requireColaboradorOrAdmin, async (req, res) => {
   const { id } = req.params
   const { nombre, telefono, fecha, hora, cancha, pagado, estado_pago, monto_pagado } = req.body
-  const canchaFinal = cancha || '1'
+  const canchaFinal = String(cancha || '1')
   const finalEstadoPago = estado_pago || (pagado ? 'pagado' : 'sin_pago')
   const finalPagado = ['pagado', 'señado'].includes(finalEstadoPago)
 
   try {
-    if (fecha && hora) {
-      const { data: existing } = await supabase
-        .from('reservas')
-        .select('id')
-        .eq('fecha', fecha)
-        .eq('hora', hora)
-        .eq('cancha', canchaFinal)
-        .neq('id', id)
-        .limit(1)
+    const db = getDb()
+    const docRef = db.collection(COLLECTIONS.RESERVAS).doc(id)
+    const currentSnap = await docRef.get()
 
-      if (existing && existing.length > 0) {
+    if (!currentSnap.exists) {
+      return res.status(404).json({ error: 'Reserva no encontrada' })
+    }
+
+    if (fecha && hora) {
+      const existingSnap = await db
+        .collection(COLLECTIONS.RESERVAS)
+        .where('fecha', '==', fecha)
+        .where('hora', '==', hora)
+        .where('cancha', '==', canchaFinal)
+        .get()
+
+      const ahora = Date.now()
+      const colision = existingSnap.docs
+        .map(serializeDoc)
+        .find(r => r.id !== id && !isHoldExpired(r, ahora))
+
+      if (colision) {
         return res.status(400).json({ error: 'El turno ya se encuentra ocupado para esa fecha, hora y cancha.' })
       }
     }
@@ -1306,22 +1305,17 @@ app.put(['/api/admin/reservas/:id', '/admin/reservas/:id'], verifyAuth, requireC
     }
 
     if (nombre !== undefined) {
-      updatePayload.nombre = packNombreConTelefono(nombre, telefono)
+      updatePayload.nombre = String(nombre).replace(/\s*\[tel:[^\]]*\]/gi, '').trim()
+    }
+    if (telefono !== undefined) {
+      updatePayload.telefono = String(telefono || '').trim()
     }
     if (fecha !== undefined) updatePayload.fecha = fecha
     if (hora !== undefined) updatePayload.hora = hora
     if (cancha !== undefined) updatePayload.cancha = canchaFinal
-    if (monto_pagado !== undefined) updatePayload.monto_pagado = monto_pagado || 0
+    if (monto_pagado !== undefined) updatePayload.monto_pagado = Number(monto_pagado) || 0
 
-    const { error } = await supabase
-      .from('reservas')
-      .update(updatePayload)
-      .eq('id', id)
-
-    if (error) {
-      console.error('Error actualizando reserva:', error)
-      return res.status(500).json({ error: error.message })
-    }
+    await docRef.update(updatePayload)
 
     res.json({ ok: true })
   } catch (err) {
@@ -1335,13 +1329,8 @@ app.delete(['/api/admin/reservas/:id', '/admin/reservas/:id'], verifyAuth, requi
   const { id } = req.params
 
   try {
-    const { error } = await supabase.from('reservas').delete().eq('id', id)
-
-    if (error) {
-      console.error('Error eliminando reserva:', error)
-      return res.status(500).json({ error: error.message })
-    }
-
+    const db = getDb()
+    await db.collection(COLLECTIONS.RESERVAS).doc(id).delete()
     res.json({ ok: true })
   } catch (err) {
     console.error('Error en DELETE /admin/reservas:', err)
@@ -1352,11 +1341,35 @@ app.delete(['/api/admin/reservas/:id', '/admin/reservas/:id'], verifyAuth, requi
 // ============================
 // GESTIÓN DE CANCHAS
 // ============================
+const verifyAdminOrPassword = async (req, password) => {
+  if (req.rol === 'admin') return true
+  if (!password) return false
+
+  const ADMIN_PASSWORD_GLOBAL = process.env.ADMIN_PASSWORD || 'admin123'
+  if (password === ADMIN_PASSWORD_GLOBAL) return true
+
+  if (req.user?.usuario_id) {
+    const userSnap = await getDb()
+      .collection(COLLECTIONS.USUARIOS)
+      .doc(String(req.user.usuario_id))
+      .get()
+
+    if (userSnap.exists) {
+      const usuario = serializeDoc(userSnap)
+      if (usuario.password === password || usuario.rol === 'admin') {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
 app.get(['/api/admin/canchas', '/admin/canchas'], verifyAuth, requireColaboradorOrAdmin, async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
-    const extras = getBusinessExtras()
-    res.json(extras.canchas)
+    const { canchas } = await getNegocioWithExtras()
+    res.json(canchas)
   } catch (err) {
     console.error('Error listando canchas:', err)
     res.status(500).json({ error: 'Error al obtener canchas' })
@@ -1369,8 +1382,7 @@ app.put(['/api/admin/canchas/:canchaId/disponibilidad', '/admin/canchas/:canchaI
   const { activa, disponible } = req.body
 
   try {
-    const extras = getBusinessExtras()
-    const canchasActuales = extras.canchas
+    const { canchas: canchasActuales } = await getNegocioWithExtras()
     const nuevoEstado = activa !== undefined ? !!activa : (disponible !== undefined ? !!disponible : true)
 
     let encontrada = false
@@ -1386,17 +1398,8 @@ app.put(['/api/admin/canchas/:canchaId/disponibilidad', '/admin/canchas/:canchaI
       return res.status(404).json({ error: 'Cancha no encontrada' })
     }
 
+    await persistNegocioFields({ canchas: canchasActualizadas })
     saveBusinessExtras({ canchas: canchasActualizadas })
-
-    try {
-      let { data: neg } = await supabase.from('negocios').select('id').limit(1).maybeSingle()
-      if (neg?.id) {
-        await supabase.from('negocios').update({ canchas: canchasActualizadas }).eq('id', neg.id)
-      }
-    } catch (errSup) {
-      console.warn('Advertencia actualizando canchas en Supabase:', errSup.message)
-    }
-
     invalidateConfigCache()
 
     res.json({
@@ -1420,8 +1423,7 @@ app.put(['/api/admin/canchas/:canchaId', '/admin/canchas/:canchaId'], verifyAuth
   }
 
   try {
-    const extras = getBusinessExtras()
-    const canchasActuales = extras.canchas || []
+    const { canchas: canchasActuales } = await getNegocioWithExtras()
     const nombreLimpio = nombre.trim()
 
     let encontrada = false
@@ -1441,17 +1443,8 @@ app.put(['/api/admin/canchas/:canchaId', '/admin/canchas/:canchaId'], verifyAuth
       return res.status(404).json({ error: 'Cancha no encontrada' })
     }
 
+    await persistNegocioFields({ canchas: canchasActualizadas })
     saveBusinessExtras({ canchas: canchasActualizadas })
-
-    try {
-      let { data: neg } = await supabase.from('negocios').select('id').limit(1).maybeSingle()
-      if (neg?.id) {
-        await supabase.from('negocios').update({ canchas: canchasActualizadas }).eq('id', neg.id)
-      }
-    } catch (errSup) {
-      console.warn('Advertencia actualizando canchas en Supabase:', errSup.message)
-    }
-
     invalidateConfigCache()
 
     res.json({
@@ -1474,26 +1467,8 @@ app.post(['/api/admin/canchas', '/admin/canchas'], verifyAuth, requireColaborado
   }
 
   try {
-    let passwordValida = req.rol === 'admin'
-    const ADMIN_PASSWORD_GLOBAL = process.env.ADMIN_PASSWORD || 'admin123'
+    const passwordValida = await verifyAdminOrPassword(req, password)
 
-    if (!passwordValida && password) {
-      if (password === ADMIN_PASSWORD_GLOBAL) {
-        passwordValida = true
-      } else if (req.user?.usuario_id) {
-        const { data: usuario, error: uErr } = await supabase
-          .from('usuarios')
-          .select('password, rol')
-          .eq('id', req.user.usuario_id)
-          .single()
-
-        if (!uErr && usuario && (usuario.password === password || usuario.rol === 'admin')) {
-          passwordValida = true
-        }
-      }
-    }
-
-    // Si no es admin y no mandó password
     if (!passwordValida && !password) {
       return res.status(403).json({ error: 'Se requiere rol o contraseña de administrador para agregar canchas.' })
     }
@@ -1502,8 +1477,7 @@ app.post(['/api/admin/canchas', '/admin/canchas'], verifyAuth, requireColaborado
       return res.status(403).json({ error: 'Contraseña de administrador incorrecta. No se realizaron cambios.' })
     }
 
-    const extras = getBusinessExtras()
-    const canchasActuales = extras.canchas || []
+    const { canchas: canchasActuales } = await getNegocioWithExtras()
     const nombreLimpio = nombre.trim()
 
     const yaExiste = canchasActuales.some(c => c.nombre.toLowerCase() === nombreLimpio.toLowerCase())
@@ -1525,17 +1499,8 @@ app.post(['/api/admin/canchas', '/admin/canchas'], verifyAuth, requireColaborado
     }
 
     const canchasActualizadas = [...canchasActuales, nuevaCancha]
+    await persistNegocioFields({ canchas: canchasActualizadas })
     saveBusinessExtras({ canchas: canchasActualizadas })
-
-    try {
-      let { data: neg } = await supabase.from('negocios').select('id').limit(1).maybeSingle()
-      if (neg?.id) {
-        await supabase.from('negocios').update({ canchas: canchasActualizadas }).eq('id', neg.id)
-      }
-    } catch (errSup) {
-      console.warn('Advertencia actualizando canchas en Supabase:', errSup.message)
-    }
-
     invalidateConfigCache()
 
     res.json({
@@ -1556,47 +1521,20 @@ app.delete(['/api/admin/canchas/:canchaId', '/admin/canchas/:canchaId'], verifyA
   const { password } = req.body || {}
 
   try {
-    let passwordValida = req.rol === 'admin'
-    const ADMIN_PASSWORD_GLOBAL = process.env.ADMIN_PASSWORD || 'admin123'
-
-    if (!passwordValida && password) {
-      if (password === ADMIN_PASSWORD_GLOBAL) {
-        passwordValida = true
-      } else if (req.user?.usuario_id) {
-        const { data: usuario, error: uErr } = await supabase
-          .from('usuarios')
-          .select('password, rol')
-          .eq('id', req.user.usuario_id)
-          .single()
-
-        if (!uErr && usuario && (usuario.password === password || usuario.rol === 'admin')) {
-          passwordValida = true
-        }
-      }
-    }
+    const passwordValida = await verifyAdminOrPassword(req, password)
 
     if (!passwordValida) {
       return res.status(403).json({ error: 'Se requiere rol o contraseña de administrador para eliminar una cancha.' })
     }
 
-    const extras = getBusinessExtras()
-    const canchasActuales = extras.canchas || []
+    const { canchas: canchasActuales } = await getNegocioWithExtras()
     if (canchasActuales.length <= 1) {
       return res.status(400).json({ error: 'No podés eliminar todas las canchas. Debe haber al menos una cancha configurada.' })
     }
 
     const canchasActualizadas = canchasActuales.filter(c => String(c.id) !== String(canchaId))
+    await persistNegocioFields({ canchas: canchasActualizadas })
     saveBusinessExtras({ canchas: canchasActualizadas })
-
-    try {
-      let { data: neg } = await supabase.from('negocios').select('id').limit(1).maybeSingle()
-      if (neg?.id) {
-        await supabase.from('negocios').update({ canchas: canchasActualizadas }).eq('id', neg.id)
-      }
-    } catch (errSup) {
-      console.warn('Advertencia eliminando cancha en Supabase:', errSup.message)
-    }
-
     invalidateConfigCache()
 
     res.json({
@@ -1616,37 +1554,17 @@ app.delete(['/api/admin/canchas/:canchaId', '/admin/canchas/:canchaId'], verifyA
 app.get(['/api/admin/config', '/admin/config'], verifyAuth, requireAdmin, async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
-    let { data: negocio } = await supabase
-      .from('negocios')
-      .select('id, nombre, telefono, direccion, plan, activo, monto_sena, precio_total, mp_access_token')
-      .limit(1)
-      .maybeSingle()
-
-    const extras = getBusinessExtras()
-
-    if (!negocio) {
-      return res.json({
-        id: '1',
-        nombre: 'Cancha Fútbol',
-        telefono: '3804201334',
-        direccion: 'San Martín',
-        monto_sena: 100,
-        precio_total: 100,
-        canchas: extras.canchas,
-        horarios: extras.horarios,
-        tiene_mp_token: false
-      })
-    }
+    const { negocio, canchas, horarios } = await getNegocioWithExtras()
 
     res.json({
-      id: negocio.id,
+      id: negocio.id || DEFAULT_NEGOCIO_DOC_ID,
       nombre: negocio.nombre || 'Cancha Fútbol',
       telefono: negocio.telefono || '',
       direccion: negocio.direccion || '',
       monto_sena: negocio.monto_sena || 100,
       precio_total: negocio.precio_total || 100,
-      canchas: extras.canchas,
-      horarios: extras.horarios,
+      canchas,
+      horarios,
       tiene_mp_token: !!negocio.mp_access_token
     })
   } catch (err) {
@@ -1668,42 +1586,30 @@ app.put(['/api/admin/config', '/admin/config'], verifyAuth, requireAdmin, async 
     if (mp_access_token) updateData.mp_access_token = mp_access_token
 
     if (horarios !== undefined) {
-      saveBusinessExtras({ horarios: normalizarHorarios(horarios) })
+      const normalizedHorarios = normalizarHorarios(horarios)
+      updateData.horarios = normalizedHorarios
+      saveBusinessExtras({ horarios: normalizedHorarios })
     }
 
     if (canchas !== undefined) {
-      saveBusinessExtras({ canchas: normalizarCanchas(canchas) })
+      const normalizedCanchas = normalizarCanchas(canchas)
+      updateData.canchas = normalizedCanchas
+      saveBusinessExtras({ canchas: normalizedCanchas })
     }
 
-    let { data: existingNeg } = await supabase.from('negocios').select('id, nombre, telefono, direccion, monto_sena, precio_total, mp_access_token').limit(1).maybeSingle()
-    let savedNegocio = null
-
-    if (existingNeg?.id && Object.keys(updateData).length > 0) {
-      const { data, error } = await supabase
-        .from('negocios')
-        .update(updateData)
-        .eq('id', existingNeg.id)
-        .select()
-
-      if (error) {
-        console.error('Error actualizando negocio en Supabase:', error)
-      } else {
-        savedNegocio = data?.[0]
-      }
-    }
-
+    const savedNegocio = await persistNegocioFields(updateData)
     const extras = getBusinessExtras()
 
     const fullConfig = {
-      id: savedNegocio?.id || existingNeg?.id || '1',
-      nombre: savedNegocio?.nombre || updateData.nombre || existingNeg?.nombre || 'Cancha Fútbol',
-      telefono: savedNegocio?.telefono !== undefined ? savedNegocio.telefono : (updateData.telefono !== undefined ? updateData.telefono : (existingNeg?.telefono || '')),
-      direccion: savedNegocio?.direccion !== undefined ? savedNegocio.direccion : (updateData.direccion !== undefined ? updateData.direccion : (existingNeg?.direccion || '')),
-      monto_sena: savedNegocio?.monto_sena !== undefined ? savedNegocio.monto_sena : (updateData.monto_sena !== undefined ? updateData.monto_sena : (existingNeg?.monto_sena || 100)),
-      precio_total: savedNegocio?.precio_total !== undefined ? savedNegocio.precio_total : (updateData.precio_total !== undefined ? updateData.precio_total : (existingNeg?.precio_total || 100)),
-      horarios: extras.horarios,
-      canchas: extras.canchas,
-      tiene_mp_token: !!(savedNegocio?.mp_access_token || updateData.mp_access_token || existingNeg?.mp_access_token)
+      id: savedNegocio?.id || DEFAULT_NEGOCIO_DOC_ID,
+      nombre: savedNegocio?.nombre || 'Cancha Fútbol',
+      telefono: savedNegocio?.telefono || '',
+      direccion: savedNegocio?.direccion || '',
+      monto_sena: savedNegocio?.monto_sena ?? 100,
+      precio_total: savedNegocio?.precio_total ?? 100,
+      horarios: savedNegocio?.horarios?.length ? normalizarHorarios(savedNegocio.horarios) : extras.horarios,
+      canchas: savedNegocio?.canchas?.length ? normalizarCanchas(savedNegocio.canchas) : extras.canchas,
+      tiene_mp_token: !!savedNegocio?.mp_access_token
     }
 
     invalidateConfigCache()
@@ -1725,14 +1631,20 @@ app.put(['/api/admin/config', '/admin/config'], verifyAuth, requireAdmin, async 
 // ============================
 app.get(['/api/admin/colaboradores', '/admin/colaboradores'], verifyAuth, requireAdmin, async (req, res) => {
   try {
-    const { data: usuarios, error } = await supabase
-      .from('usuarios')
-      .select('id, email, nombre, rol, activo, created_at')
-      .order('created_at', { ascending: false })
+    const db = getDb()
+    const snapshot = await db
+      .collection(COLLECTIONS.USUARIOS)
+      .orderBy('created_at', 'desc')
+      .get()
 
-    if (error) return res.status(500).json({ error: error.message })
-    res.json(usuarios || [])
+    const usuarios = snapshot.docs.map(docSnap => {
+      const { password: _pwd, ...safeUser } = serializeDoc(docSnap)
+      return safeUser
+    })
+
+    res.json(usuarios)
   } catch (err) {
+    console.error('Error al listar colaboradores:', err)
     res.status(500).json({ error: 'Error al listar colaboradores' })
   }
 })
@@ -1744,27 +1656,34 @@ app.post(['/api/admin/colaboradores', '/admin/colaboradores'], verifyAuth, requi
   }
 
   try {
-    const { data: nuevo, error } = await supabase
-      .from('usuarios')
-      .insert([{
-        nombre,
-        email,
-        password,
-        rol: 'colaborador',
-        activo: true
-      }])
-      .select('id, email, nombre, rol, activo, created_at')
-      .single()
+    const db = getDb()
+    const normalizedEmail = String(email).trim().toLowerCase()
 
-    if (error) {
-      if (error.code === '23505') {
-        return res.status(400).json({ error: 'Ya existe un usuario con ese correo electrónico' })
-      }
-      return res.status(500).json({ error: error.message })
+    const existingSnap = await db
+      .collection(COLLECTIONS.USUARIOS)
+      .where('email', '==', normalizedEmail)
+      .limit(1)
+      .get()
+
+    if (!existingSnap.empty) {
+      return res.status(400).json({ error: 'Ya existe un usuario con ese correo electrónico' })
     }
 
-    res.json({ ok: true, usuario: nuevo })
+    const newUser = {
+      nombre: String(nombre).trim(),
+      email: normalizedEmail,
+      password: String(password),
+      rol: 'colaborador',
+      activo: true,
+      created_at: new Date().toISOString()
+    }
+
+    const docRef = await db.collection(COLLECTIONS.USUARIOS).add(newUser)
+    const { password: _pwd, ...safeUser } = { id: docRef.id, ...newUser }
+
+    res.json({ ok: true, usuario: safeUser })
   } catch (err) {
+    console.error('Error al crear colaborador:', err)
     res.status(500).json({ error: 'Error al crear colaborador' })
   }
 })
@@ -1777,14 +1696,11 @@ app.delete(['/api/admin/colaboradores/:id', '/admin/colaboradores/:id'], verifyA
       return res.status(400).json({ error: 'No podés eliminar tu propio usuario' })
     }
 
-    const { error } = await supabase
-      .from('usuarios')
-      .delete()
-      .eq('id', id)
-
-    if (error) return res.status(500).json({ error: error.message })
+    const db = getDb()
+    await db.collection(COLLECTIONS.USUARIOS).doc(id).delete()
     res.json({ ok: true })
   } catch (err) {
+    console.error('Error al eliminar colaborador:', err)
     res.status(500).json({ error: 'Error al eliminar colaborador' })
   }
 })
@@ -1810,4 +1726,3 @@ if (!process.env.VERCEL) {
 
 export default app
 export { app, server }
-
