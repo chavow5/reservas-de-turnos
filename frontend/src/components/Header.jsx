@@ -1,5 +1,6 @@
 import { Link, useLocation } from 'react-router-dom'
 import { useTenant } from '../context/TenantContext'
+import BrandLogo from './BrandLogo'
 
 export default function Header() {
   const location = useLocation()
@@ -14,8 +15,9 @@ export default function Header() {
       <div className="max-w-6xl mx-auto flex flex-wrap justify-between items-center gap-3">
 
         <div className="flex items-center gap-3">
-          <Link to="/" className="text-xl font-bold flex items-center gap-2 hover:text-blue-400 transition-colors">
-            {nombreNegocio}
+          <Link to="/" className="text-xl font-bold flex items-center gap-2.5 hover:text-blue-400 transition-colors">
+            <BrandLogo className="w-8 h-8 shrink-0 shadow-sm rounded-lg" title={nombreNegocio} />
+            <span>{nombreNegocio}</span>
           </Link>
         </div>
 

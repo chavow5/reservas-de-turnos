@@ -240,6 +240,15 @@ export default function Dashboard() {
 
   const [activeTab, setActiveTab] = useState('turnos') // 'turnos' | 'canchas' | 'config' | 'colaboradores'
   const [filterPeriodo, setFilterPeriodo] = useState('hoy') // 'hoy' | 'proximos' | 'historial' | 'todos'
+  const [selectedProximoFecha, setSelectedProximoFecha] = useState(() => {
+    const manana = new Date()
+    manana.setHours(0, 0, 0, 0)
+    manana.setDate(manana.getDate() + 1)
+    const yyyy = manana.getFullYear()
+    const mm = String(manana.getMonth() + 1).padStart(2, '0')
+    const dd = String(manana.getDate()).padStart(2, '0')
+    return `${yyyy}-${mm}-${dd}`
+  })
   const [filterCancha, setFilterCancha] = useState('todas') // 'todas' | cancha.id
   const [filterPago, setFilterPago] = useState('todos') // 'todos' | 'pagado' | 'señado' | 'sin_pago'
   const [reservas, setReservas] = useState([])
@@ -955,6 +964,66 @@ export default function Dashboard() {
     return reservas.filter(r => r.fecha > hoy).sort((a, b) => a.fecha.localeCompare(b.fecha) || a.hora.localeCompare(b.hora))
   }, [reservas, hoy])
 
+  // Lista de días próximos (próximos 7 días + cualquier fecha futura adicional con turnos)
+  const diasProximos = useMemo(() => {
+    const base = new Date()
+    base.setHours(0, 0, 0, 0)
+    const fechasSet = new Set()
+
+    for (let offset = 1; offset <= 7; offset++) {
+      const d = new Date(base)
+      d.setDate(base.getDate() + offset)
+      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+      fechasSet.add(iso)
+    }
+
+    reservasProximos.forEach(r => {
+      if (r.fecha && r.fecha > hoy) fechasSet.add(r.fecha)
+    })
+
+    if (selectedProximoFecha && selectedProximoFecha > hoy) {
+      fechasSet.add(selectedProximoFecha)
+    }
+
+    const mananaDate = new Date(base)
+    mananaDate.setDate(base.getDate() + 1)
+    const mananaISO = `${mananaDate.getFullYear()}-${String(mananaDate.getMonth() + 1).padStart(2, '0')}-${String(mananaDate.getDate()).padStart(2, '0')}`
+
+    return Array.from(fechasSet)
+      .sort((a, b) => a.localeCompare(b))
+      .map(iso => {
+        const [y, m, d] = iso.split('-').map(Number)
+        const dateObj = new Date(y, (m || 1) - 1, d || 1)
+        const diaLargo = dateObj.toLocaleDateString('es-AR', { weekday: 'long' })
+        const diaCorto = dateObj.toLocaleDateString('es-AR', { weekday: 'short' }).replace('.', '')
+        const mesLargo = dateObj.toLocaleDateString('es-AR', { month: 'long' })
+        const mesCorto = dateObj.toLocaleDateString('es-AR', { month: 'short' }).replace('.', '')
+        const cantidad = reservasProximos.filter(r => r.fecha === iso).length
+
+        return {
+          iso,
+          esManana: iso === mananaISO,
+          diaLargo,
+          diaCorto,
+          diaNumero: d,
+          mesLargo,
+          mesCorto,
+          cantidad
+        }
+      })
+  }, [reservasProximos, hoy, selectedProximoFecha])
+
+  const diaProximoSeleccionado = useMemo(() => {
+    return diasProximos.find(d => d.iso === selectedProximoFecha) || diasProximos[0] || null
+  }, [diasProximos, selectedProximoFecha])
+
+  const reservasDiaProximo = useMemo(() => {
+    if (!diaProximoSeleccionado) return []
+    return reservasProximos
+      .filter(r => r.fecha === diaProximoSeleccionado.iso)
+      .sort((a, b) => a.hora.localeCompare(b.hora))
+  }, [reservasProximos, diaProximoSeleccionado])
+
   const reservasHistorial = useMemo(() => {
     return reservas.filter(r => r.fecha < hoy).sort((a, b) => b.fecha.localeCompare(a.fecha) || b.hora.localeCompare(a.hora))
   }, [reservas, hoy])
@@ -1380,154 +1449,238 @@ export default function Dashboard() {
 
             </div>
 
-            {/* SECCIÓN DESTACADA: CANCHAS DEL DÍA DE HOY */}
-            <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 rounded-2xl sm:rounded-3xl p-3.5 sm:p-6 text-white shadow-xl w-full overflow-hidden">
-              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 border-b border-slate-700/60 pb-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-lg sm:text-2xl font-black tracking-tight text-white">
-                      Turnos de Hoy por Cancha
-                    </h2>
-                  </div>
-                  <p className="text-amber-300 text-xs sm:text-sm font-medium mt-0.5 capitalize">
-                    {diaHoyTexto}, {diaHoyNumero} de {mesHoyTexto} ({reservasHoy.length} turnos)
-                  </p>
-                </div>
+            {/* SECCIÓN DESTACADA: CANCHAS DEL DÍA DE HOY O PRÓXIMOS DÍAS */}
+            {(() => {
+              const esVistaProximos = filterPeriodo === 'proximos' && diaProximoSeleccionado
+              const fechaPanelISO = esVistaProximos ? diaProximoSeleccionado.iso : hoy
+              const turnosPanel = esVistaProximos ? reservasDiaProximo : reservasHoy
+              const tituloPanel = esVistaProximos ? 'Turnos Próximos por Cancha' : 'Turnos de Hoy por Cancha'
+              const subtituloFecha = esVistaProximos
+                ? `${diaProximoSeleccionado.diaLargo}, ${diaProximoSeleccionado.diaNumero} de ${diaProximoSeleccionado.mesLargo} (${turnosPanel.length} turnos)`
+                : `${diaHoyTexto}, ${diaHoyNumero} de ${mesHoyTexto} (${turnosPanel.length} turnos)`
+              const tituloWhatsApp = esVistaProximos
+                ? `Turnos ${diaProximoSeleccionado.diaLargo} ${diaProximoSeleccionado.diaNumero} de ${diaProximoSeleccionado.mesLargo}`
+                : `Turnos de Hoy (${diaHoyTexto} ${diaHoyNumero})`
+              const labelCopiarWhatsApp = esVistaProximos
+                ? `Copiar ${diaProximoSeleccionado.esManana ? 'Mañana' : `${diaProximoSeleccionado.diaNumero}/${diaProximoSeleccionado.iso.split('-')[1]}`} (WhatsApp)`
+                : 'Copiar Hoy (WhatsApp)'
+              const minMananaISO = diasProximos[0]?.iso || hoy
 
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
-                  <button
-                    onClick={() => copiarWhatsApp(reservasHoy, `Turnos de Hoy (${diaHoyTexto} ${diaHoyNumero})`)}
-                    className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5"
-                  >
-                    Copiar Hoy (WhatsApp)
-                  </button>
-                  <button
-                    onClick={() => {
-                      if (nuevaReserva) {
-                        setNuevaReserva(null)
-                      } else {
-                        setNuevaReserva({
-                          nombre: '',
-                          telefono: '',
-                          cancha: canchas[0]?.id || '1',
-                          fecha: hoy,
-                          hora: '',
-                          estado_pago: 'señado',
-                          monto_pagado: config.monto_sena || 100
-                        })
-                      }
-                    }}
-                    className={`w-full sm:w-auto text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 active:scale-95 ${
-                      nuevaReserva 
-                        ? 'bg-purple-800 hover:bg-purple-900 text-white ring-2 ring-purple-400' 
-                        : 'bg-purple-600 hover:bg-purple-500 text-white'
-                    }`}
-                  >
-                    {nuevaReserva ? '✕ Cerrar Reserva' : '+ Nueva Reserva Manual'}
-                  </button>
-                </div>
-              </div>
-
-              {/* GRILLA DE TARJETAS DE CADA CANCHA PARA HOY */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 w-full">
-                {canchas.map(cancha => {
-                  const turnosCanchaHoy = reservasHoy.filter(r => String(r.cancha) === String(cancha.id))
-                  const isActiva = cancha.activa !== false
-
-                  return (
-                    <div
-                      key={cancha.id}
-                      className="bg-slate-900/90 border border-slate-700/70 rounded-xl sm:rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between backdrop-blur-md w-full min-w-0"
-                    >
-                      <div>
-                        {/* CABECERA CANCHA */}
-                        <div className="flex justify-between items-center mb-2.5 border-b border-slate-800 pb-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <div className="min-w-0">
-                              <h3 className="font-bold text-white text-sm sm:text-base truncate">{cancha.nombre}</h3>
-                              <span className="text-[10px] text-slate-400 font-mono">ID: {cancha.id}</span>
-                            </div>
-                          </div>
-
-                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${
-                            isActiva
-                              ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800'
-                              : 'bg-rose-950/80 text-rose-300 border-rose-800'
-                          }`}>
-                            {isActiva ? 'Visible' : 'Pausada'}
-                          </span>
-                        </div>
-
-                        {/* LISTA DE TURNOS DE HOY DE ESTA CANCHA */}
-                        {turnosCanchaHoy.length === 0 ? (
-                          <div className="text-center py-4 text-slate-400 bg-slate-950/40 rounded-xl border border-slate-800/60 p-2.5">
-                            <p className="text-xs font-semibold text-slate-300">Cancha disponible hoy</p>
-                            <p className="text-[10px] text-slate-500">Sin turnos reservados para hoy.</p>
-                          </div>
-                        ) : (
-                          <div className="space-y-1.5">
-                            {turnosCanchaHoy.map(t => {
-                              const contacto = obtenerLinksContactoJugador(t)
-                              return (
-                                <div
-                                  key={t.id}
-                                  className="bg-slate-950/80 p-2 rounded-xl border border-slate-800 flex justify-between items-center gap-1.5 hover:border-slate-700 transition-colors min-w-0"
-                                >
-                                  <div className="min-w-0 flex flex-col gap-1 flex-1">
-                                    <div className="min-w-0 flex items-center gap-1.5">
-                                      <span className="bg-blue-950 text-blue-300 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded border border-blue-800 shrink-0">
-                                        {t.hora} hs
-                                      </span>
-                                      <p className="font-bold text-xs text-white truncate max-w-[110px] sm:max-w-[140px]">
-                                        {t.nombre}
-                                      </p>
-                                    </div>
-                                    {contacto.tieneTelefono && (
-                                      <div className="flex items-center gap-1.5 pl-0.5">
-                                        <a
-                                          href={contacto.waUrl}
-                                          target="_blank"
-                                          rel="noreferrer"
-                                          title={`Escribir por WhatsApp a ${t.nombre} (${contacto.telefonoTexto})`}
-                                          className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-300 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800 px-1.5 py-0.5 rounded-md transition-colors"
-                                        >
-                                          💬 WSP
-                                        </a>
-                                        <a
-                                          href={contacto.telUrl}
-                                          title={`Llamar a ${t.nombre} (${contacto.telefonoTexto})`}
-                                          className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-300 bg-blue-950/80 hover:bg-blue-900 border border-blue-800 px-1.5 py-0.5 rounded-md transition-colors"
-                                        >
-                                          📞 {contacto.telefonoTexto}
-                                        </a>
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  <div className="shrink-0">
-                                    <EstadoPagoBadge
-                                      value={t.estado_pago || (t.pagado ? 'pagado' : 'sin_pago')}
-                                      onChange={nuevoEstado => cambiarEstadoPago(t.id, nuevoEstado)}
-                                      isSmall={true}
-                                      isDark={true}
-                                    />
-                                  </div>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        )}
+              return (
+                <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 rounded-2xl sm:rounded-3xl p-3.5 sm:p-6 text-white shadow-xl w-full overflow-hidden">
+                  <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 border-b border-slate-700/60 pb-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h2 className="text-lg sm:text-2xl font-black tracking-tight text-white">
+                          {tituloPanel}
+                        </h2>
                       </div>
+                      <p className="text-amber-300 text-xs sm:text-sm font-medium mt-0.5 capitalize">
+                        {subtituloFecha}
+                      </p>
+                    </div>
 
-                      <div className="mt-2.5 pt-2 border-t border-slate-800 text-[10px] text-slate-400 flex justify-between">
-                        <span>Total hoy:</span>
-                        <strong className="text-amber-300 font-bold">{turnosCanchaHoy.length} turnos</strong>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+                      <button
+                        onClick={() => copiarWhatsApp(turnosPanel, tituloWhatsApp)}
+                        className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5"
+                      >
+                        {labelCopiarWhatsApp}
+                      </button>
+                      <button
+                        onClick={() => {
+                          if (nuevaReserva) {
+                            setNuevaReserva(null)
+                          } else {
+                            setNuevaReserva({
+                              nombre: '',
+                              telefono: '',
+                              cancha: canchas[0]?.id || '1',
+                              fecha: fechaPanelISO,
+                              hora: '',
+                              estado_pago: 'señado',
+                              monto_pagado: config.monto_sena || 100
+                            })
+                          }
+                        }}
+                        className={`w-full sm:w-auto text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 active:scale-95 ${
+                          nuevaReserva 
+                            ? 'bg-purple-800 hover:bg-purple-900 text-white ring-2 ring-purple-400' 
+                            : 'bg-purple-600 hover:bg-purple-500 text-white'
+                        }`}
+                      >
+                        {nuevaReserva ? '✕ Cerrar Reserva' : '+ Nueva Reserva Manual'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* SELECTOR DE DÍAS (SOLO EN VISTA PRÓXIMOS) */}
+                  {esVistaProximos && (
+                    <div className="mb-4 pb-3 border-b border-slate-700/50">
+                      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 touch-pan-x">
+                        {diasProximos.map(dia => {
+                          const isSelected = dia.iso === diaProximoSeleccionado.iso
+                          return (
+                            <button
+                              key={dia.iso}
+                              type="button"
+                              onClick={() => setSelectedProximoFecha(dia.iso)}
+                              className={`shrink-0 px-3 py-2 rounded-xl border transition-all active:scale-95 flex flex-col items-center min-w-[78px] ${
+                                isSelected
+                                  ? 'bg-indigo-600 border-indigo-400 text-white shadow-md shadow-indigo-950/60 ring-2 ring-indigo-400/40'
+                                  : 'bg-slate-900/80 border-slate-700/70 text-slate-300 hover:border-indigo-400/60 hover:bg-slate-800/90'
+                              }`}
+                            >
+                              <span className={`text-[10px] font-extrabold uppercase tracking-wider ${
+                                isSelected ? 'text-indigo-100' : 'text-slate-400'
+                              }`}>
+                                {dia.esManana ? 'Mañana' : dia.diaCorto}
+                              </span>
+                              <span className="text-xs sm:text-sm font-black capitalize leading-tight mt-0.5">
+                                {dia.diaNumero} {dia.mesCorto}
+                              </span>
+                              <span className={`mt-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
+                                dia.cantidad > 0
+                                  ? isSelected
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : 'bg-amber-400/20 text-amber-300 border border-amber-400/30'
+                                  : isSelected
+                                    ? 'bg-indigo-700/80 text-indigo-200'
+                                    : 'bg-slate-800 text-slate-500'
+                              }`}>
+                                {dia.cantidad} {dia.cantidad === 1 ? 'turno' : 'turnos'}
+                              </span>
+                            </button>
+                          )
+                        })}
+
+                        {/* Selector de otra fecha futura */}
+                        <label className="shrink-0 px-3 py-2 rounded-xl border border-dashed border-slate-600 bg-slate-900/60 hover:border-indigo-400/70 transition-colors flex flex-col items-center justify-center min-w-[120px] cursor-pointer">
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1">
+                            Otra fecha
+                          </span>
+                          <input
+                            type="date"
+                            min={minMananaISO}
+                            value={diaProximoSeleccionado.iso}
+                            onChange={e => {
+                              if (e.target.value && e.target.value > hoy) {
+                                setSelectedProximoFecha(e.target.value)
+                              }
+                            }}
+                            className="bg-slate-800 text-white text-[11px] font-bold rounded-lg px-2 py-1 border border-slate-700 focus:outline-none focus:border-indigo-400 cursor-pointer [color-scheme:dark]"
+                          />
+                        </label>
                       </div>
                     </div>
-                  )
-                })}
-              </div>
-            </div>
+                  )}
+
+                  {/* GRILLA DE TARJETAS DE CADA CANCHA */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 w-full">
+                    {canchas.map(cancha => {
+                      const turnosCanchaDia = turnosPanel.filter(r => String(r.cancha) === String(cancha.id))
+                      const isActiva = cancha.activa !== false
+
+                      return (
+                        <div
+                          key={cancha.id}
+                          className="bg-slate-900/90 border border-slate-700/70 rounded-xl sm:rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between backdrop-blur-md w-full min-w-0"
+                        >
+                          <div>
+                            {/* CABECERA CANCHA */}
+                            <div className="flex justify-between items-center mb-2.5 border-b border-slate-800 pb-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div className="min-w-0">
+                                  <h3 className="font-bold text-white text-sm sm:text-base truncate">{cancha.nombre}</h3>
+                                  <span className="text-[10px] text-slate-400 font-mono">ID: {cancha.id}</span>
+                                </div>
+                              </div>
+
+                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${
+                                isActiva
+                                  ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800'
+                                  : 'bg-rose-950/80 text-rose-300 border-rose-800'
+                              }`}>
+                                {isActiva ? 'Visible' : 'Pausada'}
+                              </span>
+                            </div>
+
+                            {/* LISTA DE TURNOS DE ESTA CANCHA */}
+                            {turnosCanchaDia.length === 0 ? (
+                              <div className="text-center py-4 text-slate-400 bg-slate-950/40 rounded-xl border border-slate-800/60 p-2.5">
+                                <p className="text-xs font-semibold text-slate-300">
+                                  {esVistaProximos ? 'Cancha disponible este día' : 'Cancha disponible hoy'}
+                                </p>
+                                <p className="text-[10px] text-slate-500">
+                                  {esVistaProximos ? 'Sin turnos reservados para esta fecha.' : 'Sin turnos reservados para hoy.'}
+                                </p>
+                              </div>
+                            ) : (
+                              <div className="space-y-1.5">
+                                {turnosCanchaDia.map(t => {
+                                  const contacto = obtenerLinksContactoJugador(t)
+                                  return (
+                                    <div
+                                      key={t.id}
+                                      className="bg-slate-950/80 p-2 rounded-xl border border-slate-800 flex justify-between items-center gap-1.5 hover:border-slate-700 transition-colors min-w-0"
+                                    >
+                                      <div className="min-w-0 flex flex-col gap-1 flex-1">
+                                        <div className="min-w-0 flex items-center gap-1.5">
+                                          <span className="bg-blue-950 text-blue-300 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded border border-blue-800 shrink-0">
+                                            {t.hora} hs
+                                          </span>
+                                          <p className="font-bold text-xs text-white truncate max-w-[110px] sm:max-w-[140px]">
+                                            {t.nombre}
+                                          </p>
+                                        </div>
+                                        {contacto.tieneTelefono && (
+                                          <div className="flex items-center gap-1.5 pl-0.5">
+                                            <a
+                                              href={contacto.waUrl}
+                                              target="_blank"
+                                              rel="noreferrer"
+                                              title={`Escribir por WhatsApp a ${t.nombre} (${contacto.telefonoTexto})`}
+                                              className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-300 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800 px-1.5 py-0.5 rounded-md transition-colors"
+                                            >
+                                              💬 WSP
+                                            </a>
+                                            <a
+                                              href={contacto.telUrl}
+                                              title={`Llamar a ${t.nombre} (${contacto.telefonoTexto})`}
+                                              className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-300 bg-blue-950/80 hover:bg-blue-900 border border-blue-800 px-1.5 py-0.5 rounded-md transition-colors"
+                                            >
+                                              📞 {contacto.telefonoTexto}
+                                            </a>
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="shrink-0">
+                                        <EstadoPagoBadge
+                                          value={t.estado_pago || (t.pagado ? 'pagado' : 'sin_pago')}
+                                          onChange={nuevoEstado => cambiarEstadoPago(t.id, nuevoEstado)}
+                                          isSmall={true}
+                                          isDark={true}
+                                        />
+                                      </div>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="mt-2.5 pt-2 border-t border-slate-800 text-[10px] text-slate-400 flex justify-between">
+                            <span>{esVistaProximos ? 'Total día:' : 'Total hoy:'}</span>
+                            <strong className="text-amber-300 font-bold">{turnosCanchaDia.length} turnos</strong>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })()}
 
             {/* FORMULARIO NUEVA RESERVA MANUAL (INTERACTIVO CON CALENDARIO Y CANCHAS) */}
             {nuevaReserva && (
@@ -2642,8 +2795,12 @@ export default function Dashboard() {
               {/* TARJETA 2: GESTIÓN DE CANCHAS Y PRECIOS INDIVIDUALES */}
               <div className="bg-white p-4 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm border border-slate-100 space-y-4">
                 <div className="flex flex-wrap justify-between items-center gap-2 pb-2 border-b border-slate-100">
-                  <div className="flex items-center gap-2">
-                    <span className="text-lg">⚽</span>
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-9 h-9 rounded-xl bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center shrink-0">
+                      <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" />
+                      </svg>
+                    </div>
                     <div>
                       <h3 className="font-black text-slate-800 text-sm sm:text-base">Canchas y Precios Individuales</h3>
                       <p className="text-slate-500 text-[11px] sm:text-xs">

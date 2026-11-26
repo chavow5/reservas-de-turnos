@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { useTenant } from '../context/TenantContext'
 import { useAuth } from '../context/AuthContext'
+import BrandLogo from '../components/BrandLogo'
 
 const API_URL = import.meta.env.VITE_API_URL || ''
 
@@ -54,6 +55,9 @@ export default function AdminLogin() {
       <div className="bg-white p-8 rounded-3xl shadow-sm border border-slate-100 w-full max-w-md">
         
         <div className="text-center mb-6">
+          <div className="flex justify-center mb-3">
+            <BrandLogo className="w-12 h-12 shadow-md rounded-2xl" title={nombreNegocio} />
+          </div>
           <h2 className="text-2xl font-black text-slate-800">
             Acceso Administración
           </h2>

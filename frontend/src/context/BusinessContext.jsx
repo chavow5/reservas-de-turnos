@@ -66,7 +66,7 @@ export function BusinessProvider({ children }) {
 
   useEffect(() => {
     if (negocio?.nombre) {
-      document.title = `${negocio.nombre} - Reservas de Cancha`
+      document.title = `${negocio.nombre} - Reservas de Turnos`
     }
   }, [negocio?.nombre])
 
