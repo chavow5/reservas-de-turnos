@@ -1449,242 +1449,286 @@ export default function Dashboard() {
 
             </div>
 
-            {/* SECCIÓN DESTACADA: CANCHAS DEL DÍA DE HOY O PRÓXIMOS DÍAS */}
+            {/* SECCIÓN DESTACADA: HOY POR CANCHA + PRÓXIMOS POR CANCHA (AMBOS VISIBLES) */}
             {(() => {
-              const esVistaProximos = filterPeriodo === 'proximos' && diaProximoSeleccionado
-              const fechaPanelISO = esVistaProximos ? diaProximoSeleccionado.iso : hoy
-              const turnosPanel = esVistaProximos ? reservasDiaProximo : reservasHoy
-              const tituloPanel = esVistaProximos ? 'Turnos Próximos por Cancha' : 'Turnos de Hoy por Cancha'
-              const subtituloFecha = esVistaProximos
-                ? `${diaProximoSeleccionado.diaLargo}, ${diaProximoSeleccionado.diaNumero} de ${diaProximoSeleccionado.mesLargo} (${turnosPanel.length} turnos)`
-                : `${diaHoyTexto}, ${diaHoyNumero} de ${mesHoyTexto} (${turnosPanel.length} turnos)`
-              const tituloWhatsApp = esVistaProximos
-                ? `Turnos ${diaProximoSeleccionado.diaLargo} ${diaProximoSeleccionado.diaNumero} de ${diaProximoSeleccionado.mesLargo}`
-                : `Turnos de Hoy (${diaHoyTexto} ${diaHoyNumero})`
-              const labelCopiarWhatsApp = esVistaProximos
-                ? `Copiar ${diaProximoSeleccionado.esManana ? 'Mañana' : `${diaProximoSeleccionado.diaNumero}/${diaProximoSeleccionado.iso.split('-')[1]}`} (WhatsApp)`
-                : 'Copiar Hoy (WhatsApp)'
+              const renderGrillaCanchas = (listaTurnos, { emptyTitle, emptySubtitle, totalLabel }) => (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 w-full">
+                  {canchas.map(cancha => {
+                    const turnosCanchaDia = listaTurnos.filter(r => String(r.cancha) === String(cancha.id))
+                    const isActiva = cancha.activa !== false
+
+                    return (
+                      <div
+                        key={cancha.id}
+                        className="bg-slate-900/90 border border-slate-700/70 rounded-xl sm:rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between backdrop-blur-md w-full min-w-0"
+                      >
+                        <div>
+                          {/* CABECERA CANCHA */}
+                          <div className="flex justify-between items-center mb-2.5 border-b border-slate-800 pb-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div className="min-w-0">
+                                <h3 className="font-bold text-white text-sm sm:text-base truncate">{cancha.nombre}</h3>
+                                <span className="text-[10px] text-slate-400 font-mono">ID: {cancha.id}</span>
+                              </div>
+                            </div>
+
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${
+                              isActiva
+                                ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800'
+                                : 'bg-rose-950/80 text-rose-300 border-rose-800'
+                            }`}>
+                              {isActiva ? 'Visible' : 'Pausada'}
+                            </span>
+                          </div>
+
+                          {/* LISTA DE TURNOS DE ESTA CANCHA */}
+                          {turnosCanchaDia.length === 0 ? (
+                            <div className="text-center py-4 text-slate-400 bg-slate-950/40 rounded-xl border border-slate-800/60 p-2.5">
+                              <p className="text-xs font-semibold text-slate-300">{emptyTitle}</p>
+                              <p className="text-[10px] text-slate-500">{emptySubtitle}</p>
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {turnosCanchaDia.map(t => {
+                                const contacto = obtenerLinksContactoJugador(t)
+                                return (
+                                  <div
+                                    key={t.id}
+                                    className="bg-slate-950/80 p-2 rounded-xl border border-slate-800 flex justify-between items-center gap-1.5 hover:border-slate-700 transition-colors min-w-0"
+                                  >
+                                    <div className="min-w-0 flex flex-col gap-1 flex-1">
+                                      <div className="min-w-0 flex items-center gap-1.5">
+                                        <span className="bg-blue-950 text-blue-300 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded border border-blue-800 shrink-0">
+                                          {t.hora} hs
+                                        </span>
+                                        <p className="font-bold text-xs text-white truncate max-w-[110px] sm:max-w-[140px]">
+                                          {t.nombre}
+                                        </p>
+                                      </div>
+                                      {contacto.tieneTelefono && (
+                                        <div className="flex items-center gap-1.5 pl-0.5">
+                                          <a
+                                            href={contacto.waUrl}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            title={`Escribir por WhatsApp a ${t.nombre} (${contacto.telefonoTexto})`}
+                                            className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-300 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800 px-1.5 py-0.5 rounded-md transition-colors"
+                                          >
+                                            💬 WSP
+                                          </a>
+                                          <a
+                                            href={contacto.telUrl}
+                                            title={`Llamar a ${t.nombre} (${contacto.telefonoTexto})`}
+                                            className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-300 bg-blue-950/80 hover:bg-blue-900 border border-blue-800 px-1.5 py-0.5 rounded-md transition-colors"
+                                          >
+                                            📞 {contacto.telefonoTexto}
+                                          </a>
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    <div className="shrink-0">
+                                      <EstadoPagoBadge
+                                        value={t.estado_pago || (t.pagado ? 'pagado' : 'sin_pago')}
+                                        onChange={nuevoEstado => cambiarEstadoPago(t.id, nuevoEstado)}
+                                        isSmall={true}
+                                        isDark={true}
+                                      />
+                                    </div>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="mt-2.5 pt-2 border-t border-slate-800 text-[10px] text-slate-400 flex justify-between">
+                          <span>{totalLabel}</span>
+                          <strong className="text-amber-300 font-bold">{turnosCanchaDia.length} turnos</strong>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )
+
+              const abrirReservaConFecha = (fechaIso) => {
+                if (nuevaReserva && nuevaReserva.fecha === fechaIso) {
+                  setNuevaReserva(null)
+                } else {
+                  setNuevaReserva({
+                    nombre: '',
+                    telefono: '',
+                    cancha: canchas[0]?.id || '1',
+                    fecha: fechaIso,
+                    hora: '',
+                    estado_pago: 'señado',
+                    monto_pagado: config.monto_sena || 100
+                  })
+                  setTimeout(() => {
+                    document.getElementById('form-nueva-reserva')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }, 50)
+                }
+              }
+
               const minMananaISO = diasProximos[0]?.iso || hoy
 
               return (
-                <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 rounded-2xl sm:rounded-3xl p-3.5 sm:p-6 text-white shadow-xl w-full overflow-hidden">
-                  <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 border-b border-slate-700/60 pb-3">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h2 className="text-lg sm:text-2xl font-black tracking-tight text-white">
-                          {tituloPanel}
-                        </h2>
-                      </div>
-                      <p className="text-amber-300 text-xs sm:text-sm font-medium mt-0.5 capitalize">
-                        {subtituloFecha}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
-                      <button
-                        onClick={() => copiarWhatsApp(turnosPanel, tituloWhatsApp)}
-                        className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5"
-                      >
-                        {labelCopiarWhatsApp}
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (nuevaReserva) {
-                            setNuevaReserva(null)
-                          } else {
-                            setNuevaReserva({
-                              nombre: '',
-                              telefono: '',
-                              cancha: canchas[0]?.id || '1',
-                              fecha: fechaPanelISO,
-                              hora: '',
-                              estado_pago: 'señado',
-                              monto_pagado: config.monto_sena || 100
-                            })
-                          }
-                        }}
-                        className={`w-full sm:w-auto text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 active:scale-95 ${
-                          nuevaReserva 
-                            ? 'bg-purple-800 hover:bg-purple-900 text-white ring-2 ring-purple-400' 
-                            : 'bg-purple-600 hover:bg-purple-500 text-white'
-                        }`}
-                      >
-                        {nuevaReserva ? '✕ Cerrar Reserva' : '+ Nueva Reserva Manual'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* SELECTOR DE DÍAS (SOLO EN VISTA PRÓXIMOS) */}
-                  {esVistaProximos && (
-                    <div className="mb-4 pb-3 border-b border-slate-700/50">
-                      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 touch-pan-x">
-                        {diasProximos.map(dia => {
-                          const isSelected = dia.iso === diaProximoSeleccionado.iso
-                          return (
-                            <button
-                              key={dia.iso}
-                              type="button"
-                              onClick={() => setSelectedProximoFecha(dia.iso)}
-                              className={`shrink-0 px-3 py-2 rounded-xl border transition-all active:scale-95 flex flex-col items-center min-w-[78px] ${
-                                isSelected
-                                  ? 'bg-indigo-600 border-indigo-400 text-white shadow-md shadow-indigo-950/60 ring-2 ring-indigo-400/40'
-                                  : 'bg-slate-900/80 border-slate-700/70 text-slate-300 hover:border-indigo-400/60 hover:bg-slate-800/90'
-                              }`}
-                            >
-                              <span className={`text-[10px] font-extrabold uppercase tracking-wider ${
-                                isSelected ? 'text-indigo-100' : 'text-slate-400'
-                              }`}>
-                                {dia.esManana ? 'Mañana' : dia.diaCorto}
-                              </span>
-                              <span className="text-xs sm:text-sm font-black capitalize leading-tight mt-0.5">
-                                {dia.diaNumero} {dia.mesCorto}
-                              </span>
-                              <span className={`mt-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
-                                dia.cantidad > 0
-                                  ? isSelected
-                                    ? 'bg-amber-400 text-slate-950'
-                                    : 'bg-amber-400/20 text-amber-300 border border-amber-400/30'
-                                  : isSelected
-                                    ? 'bg-indigo-700/80 text-indigo-200'
-                                    : 'bg-slate-800 text-slate-500'
-                              }`}>
-                                {dia.cantidad} {dia.cantidad === 1 ? 'turno' : 'turnos'}
-                              </span>
-                            </button>
-                          )
-                        })}
-
-                        {/* Selector de otra fecha futura */}
-                        <label className="shrink-0 px-3 py-2 rounded-xl border border-dashed border-slate-600 bg-slate-900/60 hover:border-indigo-400/70 transition-colors flex flex-col items-center justify-center min-w-[120px] cursor-pointer">
-                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1">
-                            Otra fecha
-                          </span>
-                          <input
-                            type="date"
-                            min={minMananaISO}
-                            value={diaProximoSeleccionado.iso}
-                            onChange={e => {
-                              if (e.target.value && e.target.value > hoy) {
-                                setSelectedProximoFecha(e.target.value)
-                              }
-                            }}
-                            className="bg-slate-800 text-white text-[11px] font-bold rounded-lg px-2 py-1 border border-slate-700 focus:outline-none focus:border-indigo-400 cursor-pointer [color-scheme:dark]"
-                          />
-                        </label>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* GRILLA DE TARJETAS DE CADA CANCHA */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 w-full">
-                    {canchas.map(cancha => {
-                      const turnosCanchaDia = turnosPanel.filter(r => String(r.cancha) === String(cancha.id))
-                      const isActiva = cancha.activa !== false
-
-                      return (
-                        <div
-                          key={cancha.id}
-                          className="bg-slate-900/90 border border-slate-700/70 rounded-xl sm:rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between backdrop-blur-md w-full min-w-0"
-                        >
-                          <div>
-                            {/* CABECERA CANCHA */}
-                            <div className="flex justify-between items-center mb-2.5 border-b border-slate-800 pb-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <div className="min-w-0">
-                                  <h3 className="font-bold text-white text-sm sm:text-base truncate">{cancha.nombre}</h3>
-                                  <span className="text-[10px] text-slate-400 font-mono">ID: {cancha.id}</span>
-                                </div>
-                              </div>
-
-                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${
-                                isActiva
-                                  ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800'
-                                  : 'bg-rose-950/80 text-rose-300 border-rose-800'
-                              }`}>
-                                {isActiva ? 'Visible' : 'Pausada'}
-                              </span>
-                            </div>
-
-                            {/* LISTA DE TURNOS DE ESTA CANCHA */}
-                            {turnosCanchaDia.length === 0 ? (
-                              <div className="text-center py-4 text-slate-400 bg-slate-950/40 rounded-xl border border-slate-800/60 p-2.5">
-                                <p className="text-xs font-semibold text-slate-300">
-                                  {esVistaProximos ? 'Cancha disponible este día' : 'Cancha disponible hoy'}
-                                </p>
-                                <p className="text-[10px] text-slate-500">
-                                  {esVistaProximos ? 'Sin turnos reservados para esta fecha.' : 'Sin turnos reservados para hoy.'}
-                                </p>
-                              </div>
-                            ) : (
-                              <div className="space-y-1.5">
-                                {turnosCanchaDia.map(t => {
-                                  const contacto = obtenerLinksContactoJugador(t)
-                                  return (
-                                    <div
-                                      key={t.id}
-                                      className="bg-slate-950/80 p-2 rounded-xl border border-slate-800 flex justify-between items-center gap-1.5 hover:border-slate-700 transition-colors min-w-0"
-                                    >
-                                      <div className="min-w-0 flex flex-col gap-1 flex-1">
-                                        <div className="min-w-0 flex items-center gap-1.5">
-                                          <span className="bg-blue-950 text-blue-300 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded border border-blue-800 shrink-0">
-                                            {t.hora} hs
-                                          </span>
-                                          <p className="font-bold text-xs text-white truncate max-w-[110px] sm:max-w-[140px]">
-                                            {t.nombre}
-                                          </p>
-                                        </div>
-                                        {contacto.tieneTelefono && (
-                                          <div className="flex items-center gap-1.5 pl-0.5">
-                                            <a
-                                              href={contacto.waUrl}
-                                              target="_blank"
-                                              rel="noreferrer"
-                                              title={`Escribir por WhatsApp a ${t.nombre} (${contacto.telefonoTexto})`}
-                                              className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-300 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800 px-1.5 py-0.5 rounded-md transition-colors"
-                                            >
-                                              💬 WSP
-                                            </a>
-                                            <a
-                                              href={contacto.telUrl}
-                                              title={`Llamar a ${t.nombre} (${contacto.telefonoTexto})`}
-                                              className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-300 bg-blue-950/80 hover:bg-blue-900 border border-blue-800 px-1.5 py-0.5 rounded-md transition-colors"
-                                            >
-                                              📞 {contacto.telefonoTexto}
-                                            </a>
-                                          </div>
-                                        )}
-                                      </div>
-
-                                      <div className="shrink-0">
-                                        <EstadoPagoBadge
-                                          value={t.estado_pago || (t.pagado ? 'pagado' : 'sin_pago')}
-                                          onChange={nuevoEstado => cambiarEstadoPago(t.id, nuevoEstado)}
-                                          isSmall={true}
-                                          isDark={true}
-                                        />
-                                      </div>
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="mt-2.5 pt-2 border-t border-slate-800 text-[10px] text-slate-400 flex justify-between">
-                            <span>{esVistaProximos ? 'Total día:' : 'Total hoy:'}</span>
-                            <strong className="text-amber-300 font-bold">{turnosCanchaDia.length} turnos</strong>
-                          </div>
+                <div className="space-y-4 sm:space-y-6 w-full">
+                  {/* 1. PANEL TURNOS DE HOY POR CANCHA */}
+                  <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 rounded-2xl sm:rounded-3xl p-3.5 sm:p-6 text-white shadow-xl w-full overflow-hidden">
+                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 border-b border-slate-700/60 pb-3">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <h2 className="text-lg sm:text-2xl font-black tracking-tight text-white">
+                            Turnos de Hoy por Cancha
+                          </h2>
                         </div>
-                      )
+                        <p className="text-amber-300 text-xs sm:text-sm font-medium mt-0.5 capitalize">
+                          {diaHoyTexto}, {diaHoyNumero} de {mesHoyTexto} ({reservasHoy.length} turnos)
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+                        <button
+                          onClick={() => copiarWhatsApp(reservasHoy, `Turnos de Hoy (${diaHoyTexto} ${diaHoyNumero})`)}
+                          className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5"
+                        >
+                          Copiar Hoy (WhatsApp)
+                        </button>
+                        <button
+                          onClick={() => abrirReservaConFecha(hoy)}
+                          className={`w-full sm:w-auto text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 active:scale-95 ${
+                            nuevaReserva && nuevaReserva.fecha === hoy
+                              ? 'bg-purple-800 hover:bg-purple-900 text-white ring-2 ring-purple-400'
+                              : 'bg-purple-600 hover:bg-purple-500 text-white'
+                          }`}
+                        >
+                          {nuevaReserva && nuevaReserva.fecha === hoy ? '✕ Cerrar Reserva' : '+ Nueva Reserva Manual'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {renderGrillaCanchas(reservasHoy, {
+                      emptyTitle: 'Cancha disponible hoy',
+                      emptySubtitle: 'Sin turnos reservados para hoy.',
+                      totalLabel: 'Total hoy:'
                     })}
                   </div>
+
+                  {/* 2. PANEL TURNOS PRÓXIMOS POR CANCHA (DEBAJO DE HOY) */}
+                  {diaProximoSeleccionado && (
+                    <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 rounded-2xl sm:rounded-3xl p-3.5 sm:p-6 text-white shadow-xl w-full overflow-hidden">
+                      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 border-b border-slate-700/60 pb-3">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h2 className="text-lg sm:text-2xl font-black tracking-tight text-white">
+                              Turnos Próximos por Cancha
+                            </h2>
+                          </div>
+                          <p className="text-amber-300 text-xs sm:text-sm font-medium mt-0.5 capitalize">
+                            {diaProximoSeleccionado.diaLargo}, {diaProximoSeleccionado.diaNumero} de {diaProximoSeleccionado.mesLargo} ({reservasDiaProximo.length} turnos)
+                          </p>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+                          <button
+                            onClick={() =>
+                              copiarWhatsApp(
+                                reservasDiaProximo,
+                                `Turnos ${diaProximoSeleccionado.diaLargo} ${diaProximoSeleccionado.diaNumero} de ${diaProximoSeleccionado.mesLargo}`
+                              )
+                            }
+                            className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5"
+                          >
+                            Copiar {diaProximoSeleccionado.esManana ? 'Mañana' : `${diaProximoSeleccionado.diaNumero}/${diaProximoSeleccionado.iso.split('-')[1]}`} (WhatsApp)
+                          </button>
+                          <button
+                            onClick={() => abrirReservaConFecha(diaProximoSeleccionado.iso)}
+                            className={`w-full sm:w-auto text-xs font-bold px-3 py-2 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 active:scale-95 ${
+                              nuevaReserva && nuevaReserva.fecha === diaProximoSeleccionado.iso
+                                ? 'bg-purple-800 hover:bg-purple-900 text-white ring-2 ring-purple-400'
+                                : 'bg-purple-600 hover:bg-purple-500 text-white'
+                            }`}
+                          >
+                            {nuevaReserva && nuevaReserva.fecha === diaProximoSeleccionado.iso ? '✕ Cerrar Reserva' : '+ Nueva Reserva Manual'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* SELECTOR DE DÍAS PRÓXIMOS */}
+                      <div className="mb-4 pb-3 border-b border-slate-700/50">
+                        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 touch-pan-x">
+                          {diasProximos.map(dia => {
+                            const isSelected = dia.iso === diaProximoSeleccionado.iso
+                            return (
+                              <button
+                                key={dia.iso}
+                                type="button"
+                                onClick={() => setSelectedProximoFecha(dia.iso)}
+                                className={`shrink-0 px-3 py-2 rounded-xl border transition-all active:scale-95 flex flex-col items-center min-w-[78px] ${
+                                  isSelected
+                                    ? 'bg-indigo-600 border-indigo-400 text-white shadow-md shadow-indigo-950/60 ring-2 ring-indigo-400/40'
+                                    : 'bg-slate-900/80 border-slate-700/70 text-slate-300 hover:border-indigo-400/60 hover:bg-slate-800/90'
+                                }`}
+                              >
+                                <span className={`text-[10px] font-extrabold uppercase tracking-wider ${
+                                  isSelected ? 'text-indigo-100' : 'text-slate-400'
+                                }`}>
+                                  {dia.esManana ? 'Mañana' : dia.diaCorto}
+                                </span>
+                                <span className="text-xs sm:text-sm font-black capitalize leading-tight mt-0.5">
+                                  {dia.diaNumero} {dia.mesCorto}
+                                </span>
+                                <span className={`mt-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
+                                  dia.cantidad > 0
+                                    ? isSelected
+                                      ? 'bg-amber-400 text-slate-950'
+                                      : 'bg-amber-400/20 text-amber-300 border border-amber-400/30'
+                                    : isSelected
+                                      ? 'bg-indigo-700/80 text-indigo-200'
+                                      : 'bg-slate-800 text-slate-500'
+                                }`}>
+                                  {dia.cantidad} {dia.cantidad === 1 ? 'turno' : 'turnos'}
+                                </span>
+                              </button>
+                            )
+                          })}
+
+                          {/* Selector de otra fecha futura */}
+                          <label className="shrink-0 px-3 py-2 rounded-xl border border-dashed border-slate-600 bg-slate-900/60 hover:border-indigo-400/70 transition-colors flex flex-col items-center justify-center min-w-[120px] cursor-pointer">
+                            <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1">
+                              Otra fecha
+                            </span>
+                            <input
+                              type="date"
+                              min={minMananaISO}
+                              value={diaProximoSeleccionado.iso}
+                              onChange={e => {
+                                if (e.target.value && e.target.value > hoy) {
+                                  setSelectedProximoFecha(e.target.value)
+                                }
+                              }}
+                              className="bg-slate-800 text-white text-[11px] font-bold rounded-lg px-2 py-1 border border-slate-700 focus:outline-none focus:border-indigo-400 cursor-pointer [color-scheme:dark]"
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      {renderGrillaCanchas(reservasDiaProximo, {
+                        emptyTitle: 'Cancha disponible este día',
+                        emptySubtitle: 'Sin turnos reservados para esta fecha.',
+                        totalLabel: 'Total día:'
+                      })}
+                    </div>
+                  )}
                 </div>
               )
             })()}
 
             {/* FORMULARIO NUEVA RESERVA MANUAL (INTERACTIVO CON CALENDARIO Y CANCHAS) */}
             {nuevaReserva && (
-              <div className="bg-white p-4 sm:p-7 shadow-lg rounded-2xl sm:rounded-3xl border border-purple-200 border-l-4 border-l-purple-600 mb-6 animate-fade-in w-full">
+              <div id="form-nueva-reserva" className="bg-white p-4 sm:p-7 shadow-lg rounded-2xl sm:rounded-3xl border border-purple-200 border-l-4 border-l-purple-600 mb-6 animate-fade-in w-full">
                 
                 {/* Cabecera del formulario */}
                 <div className="flex items-center justify-between pb-4 mb-5 border-b border-slate-100">
